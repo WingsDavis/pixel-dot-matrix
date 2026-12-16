@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.SystemClock
+import android.net.VpnService
 import android.util.Log
 import android.widget.Toast
 import androidx.room.withTransaction
@@ -13,7 +14,9 @@ import com.example.core.backup.BackupRepository
 import com.example.core.goal.DailyFocusCalculator
 import com.example.core.goal.DailyFocusGoalSettings
 import com.example.core.goal.DailyFocusGoalStore
+import com.example.core.protection.DomainProfileStore
 import com.example.core.sync.SyncAppliedAck
+import com.example.core.sync.IncidentProtocol
 import com.example.core.sync.TimerCommand
 import com.example.core.sync.TimerSnapshotResolver
 import com.example.core.sync.TimerSnapshotStore
@@ -26,6 +29,7 @@ import com.example.data.entity.PanicLogEntity
 import com.example.data.entity.SessionLogEntity
 import com.example.data.repository.FocusTaskRepository
 import com.example.data.repository.PomodoroRepository
+import com.example.data.repository.IncidentRepository
 import com.example.service.PomodoroTileService
 import com.example.service.TimerForegroundService
 import com.google.android.gms.wearable.DataMap
@@ -75,6 +79,14 @@ class TimerRuntime internal constructor(
             dataMap.putLong("updated_at", System.currentTimeMillis())
         }.asPutDataRequest().setUrgent()
         Wearable.getDataClient(context.applicationContext).putDataItem(request).await()
+    },
+    private val protectionStarter: (Context, Boolean) -> Unit = { app, enabled ->
+        val intent = Intent(app, com.example.service.LocalDnsSinkholeVpnService::class.java)
+            .setAction(if (enabled) com.example.service.LocalDnsSinkholeVpnService.ACTION_START else com.example.service.LocalDnsSinkholeVpnService.ACTION_STOP)
+        if (enabled) {
+            check(VpnService.prepare(app) == null) { "Allow VPN access in Protection before enabling DNS blocking" }
+            ContextCompat.startForegroundService(app, intent)
+        } else app.stopService(intent)
     }
 ) {
     private val context = context.applicationContext
@@ -83,9 +95,11 @@ class TimerRuntime internal constructor(
     })
     private val commands = Mutex()
     private val repository = PomodoroRepository(database.sessionDao(), database.panicDao())
+    private val incidents = IncidentRepository(database)
     private val taskRepository = FocusTaskRepository(database.focusTaskDao())
     private val timerStore = TimerSettingsStore(this.context)
     private val goalStore = DailyFocusGoalStore(this.context)
+    private val domainProfiles = DomainProfileStore(this.context)
     private val runtimePreferences = this.context.getSharedPreferences("panic_runtime", Context.MODE_PRIVATE)
     private val taskPreferences = this.context.getSharedPreferences("task_selection", Context.MODE_PRIVATE)
     private val timerSettingsUpdates = Channel<Pair<Long, TimerSettings>>(Channel.CONFLATED)
@@ -110,7 +124,6 @@ class TimerRuntime internal constructor(
     val selectedTask = _selectedTask.asStateFlow()
     private val selectedTaskId = MutableStateFlow(taskPreferences.getString("selected_task_id", null))
     private val activeFocus = MutableStateFlow<FocusInterval?>(null)
-    private var livePanicIncidentId: String? = runtimePreferences.getString("active_incident_id", null)
     private val _steps = MutableStateFlow(0)
     val stepsTakenInPanic = _steps.asStateFlow()
     internal val activeIncidentAudit = MutableStateFlow<PanicLogEntity?>(null)
@@ -157,12 +170,13 @@ class TimerRuntime internal constructor(
                 onFocusIntervalRecorded = snapshotStore::savePendingFocusInterval,
                 onTick = { tick() }
             )
-            syncManager = WearableSyncManager(this@TimerRuntime.context, scope, engine, ::apply, snapshotStore)
+            syncManager = WearableSyncManager(this@TimerRuntime.context, scope, engine, ::apply, snapshotStore, database)
             restored?.let(engine::restore)
             captureActiveTask()
             activeFocus.value = engine.activeFocusInterval.value
             resetClockAnchor()
-            if (engine.currentState.value != PomodoroState.PANIC_MODE) livePanicIncidentId = null
+            restoreIncident()
+            activeIncidentAudit.value = repository.getPendingAuditLog()
             startCollectors()
             restored?.transitions?.lastOrNull()?.let { notifyTransition(it, settings) }
             _ready.value = true
@@ -184,6 +198,16 @@ class TimerRuntime internal constructor(
     suspend fun awaitReady() { initialization.await() }
 
     private fun startCollectors() {
+        scope.launch {
+            val intervalIds = engine.activeFocusInterval.map { it?.id }.distinctUntilChanged()
+            combine(engine.currentState, engine.isRunning, intervalIds, domainProfiles.changes) { _, _, _, _ -> Unit }
+            .map { commands.withLock {
+                domainProfiles.shouldProtect(engine.currentState.value == PomodoroState.FOCUS && engine.isRunning.value,
+                    syncManager.currentTimerSnapshot().sessionId)
+            } }.distinctUntilChanged().collect { enabled ->
+                requestProtection(enabled)
+            }
+        }
         ContextCompat.registerReceiver(context, timeReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_TIMEZONE_CHANGED)
             addAction(Intent.ACTION_TIME_CHANGED)
@@ -216,6 +240,7 @@ class TimerRuntime internal constructor(
         scope.launch {
             engine.focusIntervals.collect { interval ->
                 commands.withLock {
+                    if (snapshotStore.pendingFocusIntervals().none { it.id == interval.id }) return@withLock
                     saveFocusInterval(interval)
                     snapshotStore.removePendingFocusInterval(interval.id)
                     syncManager.pushStateToWearable(force = true)
@@ -237,9 +262,6 @@ class TimerRuntime internal constructor(
                 }
         }
         scope.launch {
-            activeIncidentAudit.value = repository.getPendingAuditLog()
-        }
-        scope.launch {
             combine(engine.currentState, engine.secondsRemaining, engine.isRunning) { _, _, _ -> }
                 .collect {
                     commands.withLock { runCatching { syncManager.pushStateToWearable() }.onFailure(::reportError) }
@@ -250,36 +272,47 @@ class TimerRuntime internal constructor(
                 Triple(state, running, (seconds + 59) / 60)
             }.distinctUntilChanged().collect { requestTileRefresh(context) }
         }
-        scope.launch {
-            var previousState = PomodoroState.FOCUS
-            engine.currentState.collect { state ->
-                if (state == PomodoroState.PANIC_MODE) {
-                    _steps.value = 0
-                    val id = livePanicIncidentId ?: UUID.randomUUID().toString().also {
-                        check(runtimePreferences.edit().putString("active_incident_id", it).commit())
-                        livePanicIncidentId = it
-                    }
-                    repository.insertIncidentIfAbsent(PanicLogEntity(incidentId = id, heartRateSpike = 138, taskName = selectedTask.value?.title))
-                    syncManager.sendPanicTriggerMessage()
-                } else if (previousState == PomodoroState.PANIC_MODE) {
-                    val resolvedId = livePanicIncidentId
-                    livePanicIncidentId = null
-                    val steps = _steps.value
-                    scope.launch {
-                        val incident = resolvedId?.let { database.panicDao().getByIncidentId(it) }
-                        if (incident != null && IncidentStatus.canTransition(incident.incidentStatus, IncidentStatus.PENDING_DETAIL)) {
-                            val updated = incident.copy(stepsTaken = steps, resolvedAt = System.currentTimeMillis(), incidentStatus = IncidentStatus.PENDING_DETAIL)
-                            repository.updatePanicLog(updated)
-                            activeIncidentAudit.value = updated
-                        }
-                        if (runtimePreferences.getString("active_incident_id", null) == resolvedId) {
-                            runtimePreferences.edit().remove("active_incident_id").commit()
-                        }
-                    }
-                }
-                previousState = state
-            }
+    }
+
+    private suspend fun restoreIncident() {
+        val legacy = runtimePreferences.getString("active_incident_id", null)
+        if (engine.currentState.value == PomodoroState.PANIC_MODE) {
+            val snapshot = syncManager.currentTimerSnapshot()
+            val id = legacy ?: snapshot.sessionId
+            val saved = database.panicDao().getByIncidentId(id) ?: incidents.capture(
+                PanicLogEntity(incidentId = id, timestamp = snapshot.updatedAtEpochMs.coerceAtLeast(1))
+            )
+            if (saved.incidentStatus == IncidentStatus.OPEN && saved.incidentType == "PANIC") {
+                syncManager.panicId = id
+            } else engine.resolvePanic()
+            if (legacy != null || syncManager.panicId == null) syncManager.pushStateToWearable(force = true)
         }
+        if (legacy != null) check(runtimePreferences.edit().remove("active_incident_id").commit())
+    }
+
+    private suspend fun startPanic(command: TimerCommand, event: IncidentProtocol.Panic) {
+        val id = requireNotNull(event.id)
+        // Repeated taps during one active recovery must not create a second row.
+        if (syncManager.panicId != null && syncManager.panicId != id) return
+        val time = event.capturedAt ?: System.currentTimeMillis()
+        val saved = incidents.capture(PanicLogEntity(incidentId = id, timestamp = time,
+            sourceDevice = if (command.sourceDevice == "wear") "WEAR" else "PHONE", taskName = selectedTask.value?.title),
+            IncidentProtocol.Alert(id, id, syncManager.currentTimerSnapshot().revision + 1, time))
+        if (saved.incidentStatus != IncidentStatus.OPEN || syncManager.panicId == id) return
+        syncManager.panicId = id
+        _steps.value = 0
+        engine.triggerPanic()
+    }
+
+    private suspend fun endPanic(id: String? = syncManager.panicId, capturedAt: Long? = null) {
+        if (id == null) return
+        val current = syncManager.panicId == id
+        val saved = incidents.resolve(id, if (current) _steps.value else 0, capturedAt)
+        if (current) {
+            engine.resolvePanic()
+            syncManager.panicId = null
+        }
+        if (saved.incidentStatus == IncidentStatus.PENDING_DETAIL) activeIncidentAudit.compareAndSet(null, saved)
     }
 
     private suspend fun saveFocusInterval(interval: FocusInterval) {
@@ -388,14 +421,21 @@ class TimerRuntime internal constructor(
                 when (action) {
                     "START" -> engine.start()
                     "PAUSE" -> engine.pause()
-                    "RESET" -> engine.reset()
+                    "RESET" -> { endPanic(); engine.reset() }
                     "SKIP" -> engine.skip()
-                    "PANIC" -> engine.triggerPanic()
-                    "RESOLVE_PANIC" -> engine.resolvePanic()
+                    "PANIC" -> startPanic(command, IncidentProtocol.panic(command, true))
+                    "RESOLVE_PANIC" -> endPanic()
                     "START_FOCUS" -> engine.syncState(PomodoroState.FOCUS, engine.focusDuration, true)
                     "START_SHORT_BREAK" -> engine.syncState(PomodoroState.SHORT_BREAK, engine.shortBreakDuration, true)
                     "START_LONG_BREAK" -> engine.syncState(PomodoroState.LONG_BREAK, engine.longBreakDuration, true)
-                    else -> error("Unsupported timer command")
+                    else -> when {
+                        action.startsWith("TRIGGER_PANIC|") -> startPanic(command, IncidentProtocol.panic(command, true))
+                        action.startsWith("RESOLVE_PANIC|") -> {
+                            val event = IncidentProtocol.panic(command, false)
+                            endPanic(event.id, event.capturedAt)
+                        }
+                        else -> error("Unsupported timer command")
+                    }
                 }
                 captureActiveTask()
                 resetClockAnchor()
@@ -421,6 +461,7 @@ class TimerRuntime internal constructor(
                 System.currentTimeMillis(), snapshotStore.pendingFocusIntervals()) }
                 ?: TimerReconciliation(PomodoroState.FOCUS, _timerSettings.value.focusDurationSeconds, false, 0, emptyList())
             engine.restore(recovered)
+            syncManager.panicId = saved?.sessionId?.takeIf { recovered.state == PomodoroState.PANIC_MODE }
             resetClockAnchor()
         }.onFailure { Log.e("TimerRuntime", "Could not recover timer snapshot", it) }
     }
@@ -462,14 +503,10 @@ class TimerRuntime internal constructor(
     fun receiveMessage(path: String, sourceNodeId: String, payload: ByteArray) = scope.launch {
         try {
             awaitReady()
-            if (path == "/incident/mark") {
+            if (path in incidentPaths) {
                 val command = TimerCommand.decode(payload) ?: return@launch
-                val action = command.action.split('|', limit = 2)
-                require(action[0] == "DISTRACTION") { "Unsupported incident action" }
-                val capturedAt = if (action.size == 2) {
-                    action[1].toLongOrNull()?.takeIf { it > 0L } ?: error("Invalid capture time")
-                } else System.currentTimeMillis()
-                markDistractionFromWear(command.id, capturedAt).join()
+                val ack = applyWatchIncident(path, command, null)
+                syncManager.sendTimerCommandAcknowledgement(sourceNodeId, ack.id, ack.applied, ack.message)
             } else syncManager.handleMessage(path, sourceNodeId, payload)
         } catch (error: Exception) {
             if (error is CancellationException) throw error
@@ -514,19 +551,11 @@ class TimerRuntime internal constructor(
             require(route in WearCommandProtocol.paths) { "Unsupported command action" }
             val command = data.getByteArray("payload")?.let(TimerCommand::decode) ?: error("Invalid command payload")
             require(command.id == id && command.sourceDevice == "wear") { "Invalid command identity" }
-            when (route) {
-                "/incident/mark" -> {
-                    require(command.action == "DISTRACTION") { "Unsupported incident action" }
-                    require(data.containsKey("created_at") && data.getLong("created_at") >= 0L) { "Invalid capture time" }
-                    val capturedAt = data.getLong("created_at").takeIf { it > 0L } ?: System.currentTimeMillis()
-                    markDistractionFromWear(id, capturedAt).join()
-                    check(database.panicDao().getByIncidentId(id) != null) { "Incident could not be saved" }
-                    SyncAppliedAck(id, true)
-                }
-                "/panic/trigger" -> apply(command.copy(action = "PANIC", baseRevision = -1))
-                "/panic/resolve" -> apply(command.copy(action = "RESOLVE_PANIC", baseRevision = -1))
-                else -> apply(command)
-            }
+            if (route in incidentPaths) {
+                val time = data.getLong("created_at", -1)
+                require(time >= 0) { "Invalid capture time" }
+                applyWatchIncident(requireNotNull(route), command, time)
+            } else apply(command)
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             SyncAppliedAck(id, false, error.message ?: "Could not apply watch action")
@@ -541,6 +570,7 @@ class TimerRuntime internal constructor(
                 if (_settingsPending.value) { reportError(IllegalStateException("Finish the pending settings restore first")); return@withLock }
                 advanceClock()
                 val safe = update(_timerSettings.value).sanitized()
+                if (resetTimer) endPanic()
                 _timerSettings.value = safe
                 engine.applySettings(safe, resetTimer)
                 resetClockAnchor()
@@ -609,8 +639,13 @@ class TimerRuntime internal constructor(
 
     fun setPhase(state: PomodoroState) = scope.launch {
         awaitReady()
+        if (state == PomodoroState.PANIC_MODE) {
+            apply(TimerCommand(action = "PANIC", baseRevision = -1, sourceDevice = "phone"))
+            return@launch
+        }
         commands.withLock {
             advanceClock()
+            endPanic()
             val duration = when (state) {
                 PomodoroState.FOCUS -> engine.focusDuration
                 PomodoroState.SHORT_BREAK -> engine.shortBreakDuration
@@ -626,6 +661,7 @@ class TimerRuntime internal constructor(
     fun selectTask(id: String) = scope.launch {
         commands.withLock {
             drainPendingFocus()
+            if (taskRepository.pending().none { it.id == id }) return@withLock
             if (::engine.isInitialized) captureActiveTask()
             selectTaskNow(id)
         }
@@ -651,14 +687,144 @@ class TimerRuntime internal constructor(
 
     fun setSteps(steps: Int) { if (steps > _steps.value) _steps.value = steps }
 
-    fun markDistractionFromWear(id: String, capturedAt: Long = System.currentTimeMillis()) = scope.launch {
-        val existing = database.panicDao().getByIncidentId(id)
-        if (existing != null) { syncManager.sendIncidentStatus(id, existing.incidentStatus); return@launch }
-        val incident = PanicLogEntity(incidentId = id, incidentType = "DISTRACTION", sourceDevice = "WEAR",
-            timestamp = capturedAt, incidentStatus = IncidentStatus.PENDING_DETAIL,
-            resolvedAt = maxOf(System.currentTimeMillis(), capturedAt), taskName = selectedTask.value?.title)
-        if (repository.insertIncidentIfAbsent(incident) != -1L) activeIncidentAudit.value = database.panicDao().getByIncidentId(id)
-        syncManager.sendIncidentStatus(id, IncidentStatus.PENDING_DETAIL)
+    internal suspend fun clearSessionHistory() = commands.withLock {
+        drainPendingFocus()
+        database.sessionDao().clearAllSessions()
+        refreshGoalClock()
+    }
+
+    internal suspend fun clearIncidentHistory() = commands.withLock {
+        check(engine.currentState.value != PomodoroState.PANIC_MODE) { "Finish recovery before deleting incidents" }
+        syncManager.clearSyncRecords {
+            database.withTransaction {
+                database.panicDao().clearAllPanicLogs()
+                database.syncOutboxDao().clearIncidents()
+            }
+        }
+        activeIncidentAudit.value = null
+        _steps.value = 0
+    }
+
+    internal suspend fun clearTasks() = commands.withLock {
+        drainPendingFocus()
+        check(taskPreferences.edit().remove("selected_task_id").commit()) { "Could not clear task selection" }
+        val metadata = runtimePreferences.edit()
+        runtimePreferences.all.keys.filter { it.startsWith("task_") }.forEach(metadata::remove)
+        check(metadata.commit()) { "Could not clear task metadata" }
+        database.focusTaskDao().clearAll()
+        selectedTaskId.value = null
+        _selectedTask.value = null
+        _tasks.value = emptyList()
+        captureActiveTask()
+        syncManager.pushTaskSummaries(null, null)
+    }
+
+    internal suspend fun resetTimingPreferences() = commands.withLock {
+        check(!_settingsPending.value) { "Finish the pending settings restore first" }
+        settingsGeneration.incrementAndGet()
+        try {
+            timerStore.write(TimerSettings())
+            goalStore.save(DailyFocusGoalSettings())
+        } finally {
+            val timer = timerStore.loadAndMigrate()
+            _timerSettings.value = timer
+            _goalSettings.value = goalStore.loadForBackup()
+            engine.applySettings(timer)
+            refreshGoalClock()
+            syncManager.pushStateToWearable(force = true)
+        }
+    }
+
+    fun setDnsProtectionEnabled(enabled: Boolean) = scope.launch {
+        awaitReady()
+        commands.withLock {
+            runCatching {
+                val session = syncManager.currentTimerSnapshot().sessionId
+                val focus = engine.currentState.value == PomodoroState.FOCUS
+                val previous = domainProfiles.shouldProtect(focus && engine.isRunning.value, session)
+                domainProfiles.setManualProtection(enabled, session.takeIf { focus })
+                // Changed requests are dispatched by the policy collector. Retry unchanged requests directly.
+                if (previous == enabled) requestProtection(enabled)
+            }.onFailure(::reportError)
+        }
+    }
+
+    private fun requestProtection(enabled: Boolean) {
+        runCatching { protectionStarter(context, enabled) }.onFailure {
+            if (enabled) com.example.service.LocalDnsSinkholeVpnService.startDenied()
+            reportError(it)
+        }
+    }
+
+    private suspend fun applyWatchIncident(path: String, command: TimerCommand, createdAt: Long?): SyncAppliedAck {
+        require(command.sourceDevice == "wear" && WearCommandProtocol.validId(command.id))
+        when (path) {
+            IncidentProtocol.TRIGGER, IncidentProtocol.RESOLVE -> {
+                val trigger = path == IncidentProtocol.TRIGGER
+                val event = IncidentProtocol.panic(command, trigger, createdAt)
+                val action = if (event.id == null) "RESOLVE_PANIC" else IncidentProtocol.panicAction(
+                    trigger, event.id, event.capturedAt ?: System.currentTimeMillis())
+                return apply(command.copy(action = action, baseRevision = -1))
+            }
+            IncidentProtocol.MARK -> {
+                val parts = command.action.split('|')
+                require(parts.first() == "DISTRACTION" && parts.size in 1..2) { "Unsupported incident action" }
+                val time = if (parts.size == 2) requireNotNull(parts[1].toLongOrNull()?.takeIf { it > 0 })
+                    else createdAt?.takeIf { it > 0 } ?: System.currentTimeMillis()
+                markDistractionFromWear(command.id, time)
+            }
+            IncidentProtocol.OUTCOME -> {
+                val (id, status) = IncidentProtocol.parseStatus(command.action)
+                commands.withLock {
+                    incidents.finish(id, status, fromWatch = true)
+                    if (activeIncidentAudit.value?.incidentId == id) activeIncidentAudit.value = repository.getPendingAuditLog()
+                }
+                syncManager.flushPendingSync()
+            }
+            else -> error("Unsupported incident route")
+        }
+        return SyncAppliedAck(command.id, true)
+    }
+
+    internal suspend fun markDistractionFromWear(id: String, capturedAt: Long = System.currentTimeMillis()) {
+        commands.withLock {
+            val saved = incidents.capture(PanicLogEntity(incidentId = id, incidentType = "DISTRACTION", sourceDevice = "WEAR",
+                timestamp = capturedAt, incidentStatus = IncidentStatus.PENDING_DETAIL,
+                resolvedAt = maxOf(System.currentTimeMillis(), capturedAt), taskName = selectedTask.value?.title))
+            if (saved.incidentStatus == IncidentStatus.PENDING_DETAIL) activeIncidentAudit.compareAndSet(null, saved)
+        }
+        syncManager.flushPendingSync()
+    }
+
+    internal fun openIncidentAudit(id: String) = incidentOperation {
+        check(id != syncManager.panicId) { "Finish recovery before editing this incident" }
+        activeIncidentAudit.value = checkNotNull(database.panicDao().getByIncidentId(id)) { "Incident no longer exists" }
+    }
+
+    internal fun finishAudit(incident: PanicLogEntity, save: Boolean) = incidentOperation {
+        if (activeIncidentAudit.value?.incidentId != incident.incidentId) return@incidentOperation
+        if (save || incident.incidentStatus !in IncidentProtocol.terminal) {
+            incidents.finish(incident.incidentId, if (save) IncidentStatus.CLOSED else IncidentStatus.DISMISSED,
+                details = incident.takeIf { save })
+        }
+        activeIncidentAudit.value = repository.getPendingAuditLog()
+    }
+
+    fun triggerFrustrationAlert() = incidentOperation {
+        val event = PanicLogEntity(incidentType = "FRUSTRATION", taskName = selectedTask.value?.title)
+        val snapshot = syncManager.currentTimerSnapshot()
+        incidents.capture(event, IncidentProtocol.Alert(event.incidentId, snapshot.sessionId, snapshot.revision, event.timestamp))
+    }
+
+    private fun incidentOperation(block: suspend () -> Unit) = scope.launch {
+        try {
+            awaitReady()
+            commands.withLock { block() }
+            syncManager.flushPendingSync()
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            reportError(error)
+        }
     }
 
     internal fun close() {
@@ -670,6 +836,8 @@ class TimerRuntime internal constructor(
     }
 
     companion object {
+        private val incidentPaths = setOf(IncidentProtocol.MARK, IncidentProtocol.TRIGGER,
+            IncidentProtocol.RESOLVE, IncidentProtocol.OUTCOME)
         private val START_ACTIONS = setOf("START", "START_FOCUS", "START_SHORT_BREAK", "START_LONG_BREAK")
         @Volatile private var instance: TimerRuntime? = null
         fun get(context: Context): TimerRuntime = instance ?: synchronized(this) {

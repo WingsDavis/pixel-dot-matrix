@@ -28,7 +28,7 @@ interface PanicDao {
     @Query("SELECT * FROM panic_logs WHERE incidentType = 'PANIC' AND incidentStatus = 'OPEN' ORDER BY timestamp DESC LIMIT 1")
     suspend fun getActivePanicLog(): PanicLogEntity?
 
-    @Query("SELECT * FROM panic_logs WHERE incidentStatus = 'PENDING_DETAIL' ORDER BY timestamp DESC LIMIT 1")
+    @Query("SELECT * FROM panic_logs WHERE incidentStatus = 'PENDING_DETAIL' ORDER BY timestamp DESC, id DESC LIMIT 1")
     suspend fun getPendingAuditLog(): PanicLogEntity?
 
     @Query("DELETE FROM panic_logs")

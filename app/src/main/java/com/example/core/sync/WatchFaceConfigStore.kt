@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import org.json.JSONArray
 
 data class WatchFacePreset(val id: String, val name: String, val config: WatchFaceConfig)
 data class WatchFacePreferences(val config: WatchFaceConfig, val presets: List<WatchFacePreset>, val recentColors: List<String>)
@@ -97,9 +98,10 @@ class WatchFaceConfigStore(private val dataStore: DataStore<Preferences>) {
         require(it.isNotEmpty() && it.length <= 64 && it.none(Char::isISOControl)) { "Use a preset name of 1-64 characters" }
     }
 
-    fun rememberColor(hex: String) {
-        val colors = (listOf(hex) + _recentColors.value).distinct().take(8)
-        runBlocking(Dispatchers.IO) { dataStore.edit { it[RECENT_COLORS] = colors.toSet() } }
+    @Synchronized fun rememberColor(hex: String) {
+        val normalized = requireNotNull(WatchFaceColors.hex(hex)) { "Use six RGB or eight ARGB hex digits" }
+        val colors = WatchFaceColors.recent(listOf(normalized) + _recentColors.value)
+        runBlocking(Dispatchers.IO) { dataStore.edit { it[ORDERED_RECENT_COLORS] = JSONArray(colors).toString(); it.remove(RECENT_COLORS) } }
         _recentColors.value = colors
     }
 
@@ -110,7 +112,8 @@ class WatchFaceConfigStore(private val dataStore: DataStore<Preferences>) {
             dataStore.edit { preferences ->
                 writeConfig(preferences, restored)
                 preferences[USER_PRESETS] = presets.map { encodePreset(it.copy(config = it.config.withoutRevisions())) }.toSet()
-                preferences[RECENT_COLORS] = recentColors.take(8).toSet()
+                preferences[ORDERED_RECENT_COLORS] = JSONArray(WatchFaceColors.recent(recentColors)).toString()
+                preferences.remove(RECENT_COLORS)
             }
         }
         refresh()
@@ -166,7 +169,13 @@ class WatchFaceConfigStore(private val dataStore: DataStore<Preferences>) {
         preferences[USER_PRESETS].orEmpty().mapNotNull(::decodePreset)
             .filter { it.id.isNotBlank() && it.id !in BUILT_IN_PRESETS && it.name.isNotBlank() }.distinctBy { it.id }
 
-    private fun readRecentColors(preferences: Preferences): List<String> = preferences[RECENT_COLORS].orEmpty().toList()
+    private fun readRecentColors(preferences: Preferences): List<String> {
+        val ordered = preferences[ORDERED_RECENT_COLORS]?.let { raw -> runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).map { array.getString(it) }
+        }.getOrNull() }
+        return WatchFaceColors.recent(ordered ?: preferences[RECENT_COLORS].orEmpty().sorted())
+    }
 
     private fun writePresets(presets: List<WatchFacePreset>) {
         runBlocking(Dispatchers.IO) {
@@ -232,6 +241,7 @@ class WatchFaceConfigStore(private val dataStore: DataStore<Preferences>) {
         private val UPDATED_AT = longPreferencesKey("updated_at")
         private val USER_PRESETS = stringSetPreferencesKey("user_presets")
         private val RECENT_COLORS = stringSetPreferencesKey("recent_colors")
+        private val ORDERED_RECENT_COLORS = stringPreferencesKey("ordered_recent_colors")
     }
 }
 

@@ -61,6 +61,8 @@ class WearHaptics internal constructor(
         shared.save(settings.value.copy(intensity = value.coerceIn(0, 255), error = null))
     }
 
+    internal fun resetPreferences() = synchronized(shared) { shared.reset() }
+
     fun play(pattern: WearHapticPattern, intensityOverride: Int? = null, eventId: String? = null) {
         synchronized(shared) {
             try {
@@ -231,6 +233,15 @@ private class HapticStore(private val prefs: SharedPreferences?) : SharedPrefere
             settings.value = old.copy(error = "Could not save haptic settings")
         }
         return saved
+    }
+
+    fun reset() {
+        val preferences = checkNotNull(prefs) { "Haptic settings are unavailable" }
+        check(preferences.edit().clear().commit()) { "Could not reset watch haptics" }
+        events = emptyMap()
+        lastPlayed.clear()
+        rejectedValues.clear()
+        refresh()
     }
 
     fun claim(pattern: WearHapticPattern, eventId: String, time: Long): Boolean {

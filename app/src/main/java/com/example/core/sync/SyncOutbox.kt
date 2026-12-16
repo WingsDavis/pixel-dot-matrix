@@ -20,6 +20,8 @@ class SyncOutbox(
 
     private val flushMutex = Mutex()
 
+    suspend fun clear(block: suspend () -> Unit) = flushMutex.withLock { block() }
+
     suspend fun enqueue(path: String, payload: ByteArray, coalesceKey: String? = null): String {
         if (coalesceKey != null) dao.deletePendingByCoalesceKey(coalesceKey)
         val id = UUID.randomUUID().toString()

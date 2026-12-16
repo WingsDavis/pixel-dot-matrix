@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,5 +39,34 @@ class DomainProfileStoreTest {
         assertFalse(store.autoActivateDuringFocus())
         store.setAutoActivateDuringFocus(true)
         assertTrue(store.autoActivateDuringFocus())
+    }
+
+    @Test fun manualOverrideAndAutomaticProtectionSurviveRecreationWithoutBlockingPausedTimers() {
+        val store = DomainProfileStore(context)
+        store.setAutoActivateDuringFocus(true)
+        assertFalse(store.shouldProtect(false, "focus-1"))
+        assertTrue(store.shouldProtect(true, "focus-1"))
+        store.setManualProtection(false, "focus-1")
+        assertFalse(DomainProfileStore(context).shouldProtect(true, "focus-1"))
+        assertTrue(store.shouldProtect(true, "focus-2"))
+        store.setManualProtection(true, null)
+        assertTrue(store.shouldProtect(false, "break"))
+        store.setManualProtection(false, null)
+        assertFalse(store.shouldProtect(false, "break"))
+    }
+
+    @Test fun temporaryOverrideExpiresAfterRecreationAndInvalidRulesNeverMutateProfiles() {
+        var now = 1_000L
+        val store = DomainProfileStore(context) { now }
+        store.temporarilyUnblock(10_000)
+        assertTrue(DomainProfileStore(context) { now }.isTemporarilyUnblocked())
+        now = 11_000
+        assertFalse(DomainProfileStore(context) { now }.isTemporarilyUnblocked())
+        val original = store.activeDomains()
+        assertThrows(IllegalArgumentException::class.java) { store.setDomains(listOf("good.com", "bad domain")) }
+        assertEquals(original, store.activeDomains())
+        assertThrows(IllegalArgumentException::class.java) { store.saveProfile(" ") }
+        assertThrows(IllegalArgumentException::class.java) { store.saveProfile("x".repeat(65)) }
+        assertThrows(IllegalArgumentException::class.java) { store.selectProfile("missing") }
     }
 }

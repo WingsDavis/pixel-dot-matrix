@@ -56,4 +56,7 @@ interface SyncOutboxDao {
 
     @Query("DELETE FROM sync_outbox")
     suspend fun clearAll()
+
+    @Query("DELETE FROM sync_outbox WHERE path IN ('/panic/trigger', '/panic/frustration', '/incident/status')")
+    suspend fun clearIncidents()
 }

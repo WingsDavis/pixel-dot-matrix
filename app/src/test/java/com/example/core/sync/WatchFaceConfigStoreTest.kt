@@ -20,6 +20,18 @@ import org.robolectric.annotation.Config
 class WatchFaceConfigStoreTest {
     private val context get() = ApplicationProvider.getApplicationContext<Context>()
 
+    @Test fun recentColorsRetainUsageOrderAcrossRecreationAndRestore() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(produceFile = { tempFile("recent") })
+        val store = WatchFaceConfigStore(dataStore)
+        store.rememberColor("AABBCC")
+        store.rememberColor("#ffffff")
+        store.rememberColor("#FFAABBCC")
+        assertEquals(listOf("#ffaabbcc", "#ffffffff"), WatchFaceConfigStore(dataStore).recentColors.value)
+        store.restore(WatchFaceConfig(), emptyList(), listOf("#ffffff", "AABBCC", "bad"))
+        assertEquals(listOf("#ffffffff", "#ffaabbcc"), WatchFaceConfigStore(dataStore).recentColors.value)
+        assertThrows(IllegalArgumentException::class.java) { store.rememberColor("bad") }
+    }
+
     @Test fun userPresetCrudPersistsAllFieldsAndCannotChangeBuiltIns() = runTest {
         val dataStore = PreferenceDataStoreFactory.create(produceFile = { tempFile("preset-crud") })
         val store = WatchFaceConfigStore(dataStore)

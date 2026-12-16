@@ -56,7 +56,6 @@ class MainActivity : ComponentActivity() {
                 // If service dismissed the overlay (steps met), we manually resolve on our state machine too!
                 val totalSteps = intent.getIntExtra("steps", 50)
                 viewModel.setSteps(totalSteps)
-                viewModel.incrementStepsSimulated() // simulated extra step to fulfill 50 if needed
                 viewModel.resolvePanicManually()
             }
         }
@@ -66,7 +65,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        if (intent.getBooleanExtra("TRIGGER_PANIC", false)) {
+        if (savedInstanceState == null && intent.getBooleanExtra("TRIGGER_PANIC", false)) {
             viewModel.triggerPanic()
         }
 

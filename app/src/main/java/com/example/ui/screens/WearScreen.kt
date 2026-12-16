@@ -3,7 +3,6 @@
 package com.example.ui.screens
 
 import android.content.Context
-import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
@@ -74,7 +73,6 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -88,6 +86,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import com.example.core.sync.WatchFaceSyncPhase
 import com.example.core.sync.WatchFaceConfig
+import com.example.core.sync.WatchFaceColors
 import com.example.core.sync.LogoUiState
 import com.example.core.sync.LogoSyncPhase
 import com.example.core.media.LogoFit
@@ -129,7 +128,7 @@ private val studioColors = listOf(
 )
 
 private fun studioColorFor(raw: String, fallback: String): StudioColor =
-    studioColors.firstOrNull { it.hex.equals(raw, true) } ?: normalizeHexColor(raw)?.let {
+    studioColors.firstOrNull { it.hex.equals(raw, true) } ?: WatchFaceColors.hex(raw)?.let {
         StudioColor("custom", "Custom", it, Color(it.toColorInt()))
     } ?: studioColors.first { it.id == fallback }
 
@@ -158,13 +157,14 @@ fun WearScreen(
     val bottomRightSlotMode = editorConfig.bottomRightSlotMode
     val ambientStyle = editorConfig.ambientStyle
     var customHex by remember { mutableStateOf("") }
-    var customPreviewColor by remember { mutableStateOf<Color?>(null) }
+    var colorInputMode by remember { mutableStateOf("Hex") }
+    var colorTarget by remember { mutableStateOf("Hour") }
+    val parsedColor = if (colorInputMode == "Hex") WatchFaceColors.hex(customHex) else WatchFaceColors.rgb(customHex)
     var presetDialog by remember { mutableStateOf<String?>(null) }
     var presetName by remember { mutableStateOf("") }
     val selectedUserPreset = userPresets.firstOrNull { it.id == themePreset }?.id
     var presetError by remember { mutableStateOf<String?>(null) }
     fun applyPreset(id: String) {
-        customPreviewColor = null
         customHex = ""
         viewModel.applyWatchFacePreset(id)
     }
@@ -233,7 +233,7 @@ fun WearScreen(
 
         WatchFacePreview(
             previewState = previewState,
-            hourColor = customPreviewColor ?: hourColor.color,
+            hourColor = hourColor.color,
             minuteColor = minuteColor.color,
             secondColor = secondColor.color,
             customText = customText,
@@ -325,29 +325,36 @@ fun WearScreen(
             Text("Second", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             ColorSwatches(studioColors, secondColor) { option -> viewModel.editWatchFaceDraft { it.copy(secondColor = option.hex) } }
             Text("Custom preview color", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            StudioChipRow(listOf("Hour", "Minute", "Second"), colorTarget, { colorTarget = it })
+            StudioChipRow(listOf("Hex", "RGB"), colorInputMode, { colorInputMode = it; customHex = "" })
             OutlinedTextField(
                 value = customHex,
                 onValueChange = { customHex = it },
-                label = { Text("Hex, e.g. #FF4DD2") },
+                label = { Text(if (colorInputMode == "Hex") "Hex RGB / ARGB" else "RGB (0-255), e.g. 255, 77, 210") },
+                isError = customHex.isNotBlank() && parsedColor == null,
+                supportingText = { if (customHex.isNotBlank() && parsedColor == null) Text(if (colorInputMode == "Hex") "Enter six RGB or eight ARGB hex digits" else "Enter three comma-separated numbers from 0 to 255") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
             OutlinedButton(onClick = {
-                normalizeHexColor(customHex)?.let { hex ->
-                    customPreviewColor = Color(hex.toColorInt())
-                    viewModel.rememberWatchFaceColor(hex)
+                parsedColor?.let { hex ->
+                    viewModel.previewWatchFaceColor(colorTarget, hex)
+                    previewState = "Idle"
                 }
-            }, modifier = Modifier.fillMaxWidth()) { Text("Use in Preview") }
-            customPreviewColor?.let { color ->
-                Text("Custom color is preview-only; WFF uses its declared palette.", color = Color(0xFFFFCA28), fontSize = 11.sp)
-                Box(Modifier.size(28.dp).background(color, CircleShape))
-                if (color.luminance() < 0.18f) Text("Low contrast on black background", color = Color(0xFFFF8A80), fontSize = 11.sp)
+            }, enabled = parsedColor != null, modifier = Modifier.fillMaxWidth()) { Text("Preview $colorTarget Color") }
+            Text("Phone colors are preview-only. Set watch colors in the Wear OS face editor. Active timers use session colors.", color = Color(0xFFFFCA28), fontSize = 12.sp)
+            val contrastColors = listOf("Hour" to hourColor.hex, "Minute" to minuteColor.hex, "Second" to secondColor.hex)
+            (contrastColors + listOfNotNull(parsedColor?.let { "Custom" to it })).distinctBy { it.second }.forEach { (label, hex) ->
+                val contrast = WatchFaceColors.contrastOnBlack(hex) ?: return@forEach
+                if (contrast < 4.5) Text("$label: low contrast on black (${String.format(java.util.Locale.ROOT, "%.1f", contrast)}:1)", color = Color(0xFFFF8A80), fontSize = 12.sp)
             }
             if (recentColors.isNotEmpty()) {
                 Text("Recent", color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp)
                 ColorSwatches(recentColors.mapIndexed { index, hex -> StudioColor("recent_$index", hex, hex, Color(hex.toColorInt())) }, StudioColor("none", "", "", Color.Transparent)) { option ->
                     customHex = option.hex
-                    customPreviewColor = Color(option.hex.toColorInt())
+                    colorInputMode = "Hex"
+                    viewModel.previewWatchFaceColor(colorTarget, option.hex)
+                    previewState = "Idle"
                 }
             }
             Spacer(modifier = Modifier.height(12.dp))
@@ -585,7 +592,7 @@ private fun ColorSwatches(
         colors.forEach { option ->
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .background(option.color)
                     .border(
@@ -594,6 +601,7 @@ private fun ColorSwatches(
                         shape = CircleShape
                     )
                     .clickable { onSelected(option) }
+                    .semantics { contentDescription = "${option.label}, ${option.hex}${if (option.id == selected.id) ", selected" else ""}" }
             )
         }
     }
@@ -819,12 +827,6 @@ internal fun WatchFacePreview(
     }
 }
 
-private fun normalizeHexColor(raw: String): String? {
-    val value = raw.trim().removePrefix("#")
-    if (!value.matches(Regex("[0-9a-fA-F]{6}([0-9a-fA-F]{2})?"))) return null
-    return if (value.length == 6) "#ff${value.lowercase()}" else "#${value.lowercase()}"
-}
-
 private fun previewDigits(state: String): Pair<String, String> {
     val now = java.time.LocalTime.now()
     return when (state) {
@@ -919,25 +921,14 @@ private fun Color.toArgbInt(): Int {
 }
 
 private fun openWatchFaceEditor(context: Context) {
-    val pixelWatchIntent = Intent(Intent.ACTION_MAIN).apply {
-        component = ComponentName(
-            "com.google.android.apps.wear.companion",
-            "com.google.android.apps.wear.companion.core.application.RootActivity"
-        )
-        addCategory(Intent.CATEGORY_LAUNCHER)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    val legacyWearIntent = context.packageManager
-        .getLaunchIntentForPackage("com.google.android.wearable.app")
-        ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-    try {
-        context.startActivity(pixelWatchIntent)
-    } catch (_: android.content.ActivityNotFoundException) {
-        if (legacyWearIntent != null) {
-            context.startActivity(legacyWearIntent)
+    for (packageName in listOf("com.google.android.apps.wear.companion", "com.google.android.wearable.app")) {
+        val launch = context.packageManager.getLaunchIntentForPackage(packageName) ?: continue
+        try {
+            context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
+        } catch (_: android.content.ActivityNotFoundException) {
+            // Try the other supported companion rather than a private Activity name.
         }
-        Toast.makeText(context, "Wear OS companion app is not installed", Toast.LENGTH_LONG).show()
     }
+    Toast.makeText(context, "Wear OS companion app is not installed", Toast.LENGTH_LONG).show()
 }

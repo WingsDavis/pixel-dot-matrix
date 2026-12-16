@@ -32,7 +32,6 @@ abstract class AppDatabase : RoomDatabase() {
                     "panic_pomodoro_db"
                 )
                 .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
-                .fallbackToDestructiveMigration()
                 .build()
                 INSTANCE = instance
                 instance
@@ -73,7 +72,11 @@ abstract class AppDatabase : RoomDatabase() {
                 database.execSQL("ALTER TABLE panic_logs ADD COLUMN sourceDevice TEXT NOT NULL DEFAULT 'PHONE'")
                 database.execSQL("ALTER TABLE panic_logs ADD COLUMN incidentStatus TEXT NOT NULL DEFAULT 'OPEN'")
                 database.execSQL("UPDATE panic_logs SET incidentId = 'legacy-' || id")
-                database.execSQL("UPDATE panic_logs SET incidentStatus = CASE WHEN resolvedAt IS NULL THEN 'OPEN' ELSE 'PENDING_DETAIL' END")
+                database.execSQL("""UPDATE panic_logs SET incidentStatus = CASE
+                    WHEN resolvedAt IS NULL THEN 'OPEN'
+                    WHEN length(trim(coalesce(targetApp, '') || coalesce(triggerReason, '') ||
+                        coalesce(forensicNotes, ''))) > 0 THEN 'CLOSED'
+                    ELSE 'PENDING_DETAIL' END""")
             }
         }
 

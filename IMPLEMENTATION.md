@@ -32,7 +32,7 @@ The application leverages a real-time, low-latency, bidirectional synchronizer b
 * **`/pomodoro/state` (Data Layer)**: Pushes complete session parameters from mobile to wear synchronously using `PutDataMapRequest`.
 * **`/pomodoro/control` (Message Layer)**: Sends control strings (`START`, `PAUSE`, `SKIP`, `RESET`, `START_FOCUS`, etc.) from Wear to control the active Pomodoro session on Mobile.
 * **`/panic/trigger` & `/panic/resolve` (Message Layer)**: Bidirectional triggers used to enter or resolve the step-based Panic Mode.
-* **`/panic/frustration` (Message Layer)**: Immediate watch nudge triggers when Stress/HRV patterns are logged or test alerts are pressed on the phone.
+* **`/panic/frustration` (Message Layer)**: A user-requested watch reminder tied to an incident and timer session.
 
 ---
 
@@ -46,19 +46,19 @@ The application leverages a real-time, low-latency, bidirectional synchronizer b
     - `is_running`: Active timer ticking state.
     - `is_panic_active`: Urgent flag denoting active physical intervention.
 * **Watch (`:wear`) Configuration**:
-  - `MainActivity.kt` implements `DataClient.OnDataChangedListener` and `MessageClient.OnMessageReceivedListener`.
+  - `MainActivity.kt` observes foreground DataItems. `WearSyncService.kt` handles messages.
   - Safely falls back to `current_phase` if the standard state is empty.
-  - Automatically launches the companion watch layout when state changes or immediate messages are received.
+  - Watch alert launches depend on OS background rules and foreground acceptance.
 
 ### Feature 2: "Incident Response" Distraction Audit
-Treats focus breaches like network security incidents. Instead of just noting failure, the app forces a retrospective breakdown to build a personal attention threat model.
+Records optional incident details for local review.
 * **Database Layer (`PanicLogEntity.kt`)**: Added audit fields:
   - `targetApp`: App/Website that caused the distraction.
   - `triggerReason`: Internal catalyst (e.g., Boredom, Stuck on a bug, Notification, Habitual reflex).
   - `forensicNotes`: Descriptive breakdown of the context surrounding the focus breach.
 * **UI & ViewModel Layer**:
-  - When step-based Panic Mode is resolved, the system instantiates an `activeIncidentAudit` state inside `PomodoroViewModel.kt`.
-  - A forensic dialog in `TimerScreen.kt` prompts the user for inputs.
+  - The shared timer runtime exposes the next pending incident for review.
+  - The dialog in `DefenseScreen.kt` supports completion, dismissal and later editing.
   - Audit logs are persistently displayed in `DefenseScreen.kt`, while focus/session history is displayed in `InsightsScreen.kt`.
 
 ### Feature 3: On-Device Predictive Vulnerability Engine
@@ -70,25 +70,19 @@ Analyzes historic distraction audits purely locally to predict future failures.
   - Displays predictions directly on the **ON-DEVICE THREAT ASSESSMENT** card in `TimerScreen.kt`.
 
 ### Feature 4: Local DNS Sinkhole VPN
-A physical barrier that drops distraction packets directly at the system network interface.
+An optional local DNS filter; not a general traffic filter or encryption service.
 * **Vpn Engine (`LocalDnsSinkholeVpnService.kt`)**:
   - Implements standard Android `VpnService`.
   - Establishes a local DNS-only VPN resolver and routes queries for the synthetic DNS server through the VPN.
   - Parses UDP DNS questions, returns NXDOMAIN for blocked domains, and forwards allowed DNS queries to an upstream resolver.
-  - Includes a preloaded blocklist (`SINKHOLE_DOMAINS`) matching popular networks: Facebook, Instagram, TikTok, Twitter/X, Reddit, YouTube, and Google News.
+  - Named profiles use `DomainProfileStore.DEFAULT_DOMAINS` as the starting list. Allowed UDP DNS goes to 8.8.8.8.
   - Integrated into `AndroidManifest.xml` requiring `BIND_VPN_SERVICE` and `FOREGROUND_SERVICE` permissions.
   - Controlled by a fluid dashboard toggle in the Mobile application.
 
-### Feature 5: Biometric Frustration Interception
-Triggers physical warnings directly on the wrist *before* the user breaks focus, targeting biometric indicators of frustration (e.g., drop in HRV, stress spikes).
-* **Companion Communication**:
-  - Mobile features a **TEST NUDGE** button to transmit a `TRIGGER_FRUSTRATION` action to the companion.
-* **Watch Feedback**:
-  - `WearSyncService.kt` intercepts `/panic/frustration` and wakes up the wearable screen.
-  - `MainActivity.kt` triggers `startFrustrationVibrator()`, implementing a custom dual-pulse gentle pattern to cue deep breathing.
-  - Renders a visually striking **Burnout Warning** card detailing the Stress spike, with options to:
-    1. **TAKE 5 MIN BREAK**: Sends a pause signal back to Mobile and dismisses the alert.
-    2. **DISMISS**: Returns to the standard companion visual interface.
+### Feature 5: Watch Break Reminders
+The phone can request a reminder. This feature does not diagnose stress or
+measure HRV. Taking a break or dismissing a reminder sends the corresponding
+outcome to the phone. The break action uses the configured short break.
 
 ### Feature 6: Watch Face Dynamic Complication Integration
 * **Massive Dot Matrix Session Timer (`watchface.xml`)**:
@@ -107,7 +101,7 @@ Triggers physical warnings directly on the wrist *before* the user breaks focus,
   - Replaces the previous utility-style Wear screen with a dark, watch-matched studio surface.
   - Provides a circular live preview, state tabs, color swatches for timer/seconds/idle colors, owned complication mode controls, panic-logo visibility, and a diagnostics section.
   - Pushes app-owned complication settings over `/pomodoro/watchface/config/v2` and displays watch acknowledgement state.
-  - Opens the installed Pixel Watch companion app through its verified `RootActivity` for WFF-owned color editing.
+  - Uses the companion app's launch intent for WFF-owned color editing.
 * **Phone-Driven Watch Face Config (`WearableSyncManager.kt` and `WearSyncService.kt`)**:
   - Syncs `timerColor`, `secondsColor`, `idleTimeColor`, `customText`, `leftSlotMode`, `bottomRightSlotMode`, `showPanicLogo`, `ambientStyle`, and `themePreset`.
   - Every apply includes `schema_version=2` and a unique `revision` and is sent as an urgent persistent DataItem.
@@ -118,7 +112,7 @@ Triggers physical warnings directly on the wrist *before* the user breaks focus,
   - `BottomRightComplicationService.kt` supports bottom-right modes for date, phase, timer, battery placeholder, and hidden.
 * **WFF Configuration Boundary**:
   - App-owned complication content and behavior can sync directly through `:wear`.
-  - `hour_color`, `minute_color`, and `second_color` are independent WFF `ColorConfiguration` values with Cyan, Orange, Blue, Green, Yellow, Red, and White options.
+  - `hour_color`, `minute_color`, and `second_color` have twenty declared WFF colors each. Arbitrary phone colors are preview-only.
   - The default interactive clock remains Hour Orange, Minute White, and Second Arc Orange.
   - Active session digits remain state-driven: Focus Blue, Short Break Yellow, Long Break Green, and Panic Red.
   - Original, Cyan, Focus, and High Contrast WFF flavors provide editor presets.
@@ -400,6 +394,35 @@ Triggers physical warnings directly on the wrist *before* the user breaks focus,
 - Logo taps belong to the visible provider; hidden images have no panic tap
   overlay. Physical rendering/binding/reconnection checks remain pending.
 - See `docs/LOGOS.md` for limits, persistence, receipt, and privacy details.
+
+### Custom Colors (Roadmap Item 17)
+
+- Phone hex/RGB entry normalizes ARGB values, retains ordered recent colors,
+  and warns using alpha-composited sRGB contrast on black without blocking use.
+- Independent hour/minute/second custom previews do not claim native WFF writes.
+  The twenty WFF palette choices remain under the native face editor.
+- Stable progress-provider phase titles replace duration-based phase/color
+  inference. Old provider text remains supported, and unknown data keeps the clock.
+- See `docs/COLORS.md`; physical rendering/editor checks remain pending.
+
+### Domain Management (Roadmap Item 18)
+
+- Named profiles normalize IDN/STD3 domains, validate edits, persist selection,
+  and protect the default profile. Temporary unblock expires from stored time.
+- The shared timer runtime observes running focus and protection preferences;
+  closed phone UI does not disable automation. Manual off suppresses the current
+  focus session, while explicit manual on remains independent of automation.
+- The DNS-only service owns actual lifecycle state. Bounded IPv4/UDP parsing and
+  protected connected upstream sockets validate replies without a 1500-byte cap.
+- See `docs/DOMAINS.md` for limits, upstream processing and pending device checks.
+
+### Unified Incidents (Roadmap Item 19)
+
+- Unique event IDs, versioned alerts and command retries flow through one timer
+  runtime. Room status and its pending sync entry commit atomically.
+- The watch stores outcomes before acknowledging. Terminal states are final;
+  later edits preserve them. No synthetic heart-rate reading is recorded.
+- See [Incidents](docs/INCIDENTS.md) for migration and device-test scope.
 
 When working on this project, verify and build on top of these files:
 

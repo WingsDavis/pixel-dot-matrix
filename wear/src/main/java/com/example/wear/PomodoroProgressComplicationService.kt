@@ -21,6 +21,7 @@ class PomodoroProgressComplicationService : SuspendingComplicationDataSourceServ
                 max = 1500f,
                 contentDescription = PlainComplicationText.Builder("Pomodoro idle").build()
             ).setText(PlainComplicationText.Builder("Pomo").build())
+                .setTitle(PlainComplicationText.Builder("PPIDLE").build())
                 .setTapAction(ComplicationActions.openTimer(this)).build()
             else -> null
         }
@@ -38,12 +39,12 @@ class PomodoroProgressComplicationService : SuspendingComplicationDataSourceServ
             else -> timer.remainingSeconds.toFloat()
         }
 
-        val stateText = when (timer.state) {
-            "FOCUS" -> "Focus"
-            "SHORT_BREAK" -> "Short Break"
-            "LONG_BREAK" -> "Long Break"
-            "PANIC_MODE" -> "Panic"
-            else -> "Focus"
+        // Nonlocalized, at most seven characters: WFF must not infer the phase from its duration.
+        val (phaseTag, stateText) = when (timer.state) {
+            "SHORT_BREAK" -> "PPSHORT" to "Short Break"
+            "LONG_BREAK" -> "PPLONG" to "Long Break"
+            "PANIC_MODE" -> "PPPANIC" to "Panic"
+            else -> "PPFOCUS" to "Focus"
         }
 
         val description = PlainComplicationText.Builder("$stateText timer").build()
@@ -73,6 +74,7 @@ class PomodoroProgressComplicationService : SuspendingComplicationDataSourceServ
             )
         }
         return builder.setText(PlainComplicationText.Builder(stateText).build())
+            .setTitle(PlainComplicationText.Builder(phaseTag).build())
             .setTapAction(if (timer.state == "PANIC_MODE") ComplicationActions.openPanic(this) else ComplicationActions.openTimer(this))
             .build()
     }

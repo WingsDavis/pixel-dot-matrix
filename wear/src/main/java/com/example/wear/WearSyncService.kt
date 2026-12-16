@@ -15,6 +15,9 @@ import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import com.example.core.sync.WearCommandProtocol
+import com.example.core.sync.IncidentProtocol
+import com.example.core.sync.WatchPrivacyReport
+import com.google.android.gms.tasks.Task
 import com.example.core.sync.SyncAppliedAck
 import com.example.core.sync.WatchFaceLogoProtocol
 import com.google.android.gms.tasks.Tasks
@@ -24,6 +27,33 @@ import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 
 class WearSyncService : WearableListenerService() {
+    private val incidents by lazy { WearIncidentStore(this) }
+
+    override fun onRequest(nodeId: String, path: String, request: ByteArray): Task<ByteArray>? {
+        if (path != WatchPrivacyReport.PATH || request.size !in 1..32) return null
+        return try {
+            when (request.decodeToString()) {
+                WatchPrivacyReport.READ -> Unit
+                WatchPrivacyReport.CLEAR_SAMPLE -> {
+                    val timer = getSharedPreferences("pomodoro_sync_prefs", MODE_PRIVATE)
+                    check(timer.edit().remove("current_hr").remove("current_hr_at").commit())
+                    ComplicationUpdates.clearHeartRate(this)
+                }
+                WatchPrivacyReport.CLEAR_HAPTICS -> WearHaptics(this).resetPreferences()
+                WatchPrivacyReport.CLEAR_RECEIPTS -> {
+                    val timer = getSharedPreferences("pomodoro_sync_prefs", MODE_PRIVATE)
+                    check(timer.getString("state", null) != "PANIC_MODE") { "Finish recovery first" }
+                    check(getSharedPreferences(WearIncidentStore.PREFS, MODE_PRIVATE).edit().clear().commit())
+                    check(getSharedPreferences("wear_alert_dispatch", MODE_PRIVATE).edit().clear().commit())
+                    WearCommandOutbox(this, Wearable.getNodeClient(this), Wearable.getMessageClient(this)).clearAppliedReceipts()
+                }
+                else -> return null
+            }
+            Tasks.forResult(WearSensorPrivacy.report(this).encode())
+        } catch (error: Exception) {
+            Tasks.forException(error)
+        }
+    }
 
     override fun onDataChanged(dataEvents: DataEventBuffer) {
         super.onDataChanged(dataEvents)
@@ -72,6 +102,7 @@ class WearSyncService : WearableListenerService() {
     internal fun applyTimerState(data: com.google.android.gms.wearable.DataMap): Boolean {
         val state = data.getString("state") ?: "FOCUS"
         if (state !in setOf("FOCUS", "SHORT_BREAK", "LONG_BREAK", "PANIC_MODE")) return false
+        if (state == "PANIC_MODE" && data.getString("session_id")?.let(incidents::status)?.let { it != "OPEN" } == true) return false
         val prefs = getSharedPreferences("pomodoro_sync_prefs", MODE_PRIVATE)
         synchronized(prefs) {
             val revision = data.getLong("timer_revision", -1L)
@@ -114,37 +145,41 @@ class WearSyncService : WearableListenerService() {
         }
         val result = runCatching {
             when (messageEvent.path) {
-                "/incident/status" -> {
-                    val incidentId = String(payload).substringBefore('|')
-                    WearCommandOutbox(this, Wearable.getNodeClient(this), Wearable.getMessageClient(this))
-                        .acknowledge(incidentId)
+                IncidentProtocol.STATUS -> {
+                    val incidentId = incidents.applyStatus(payload.toString(Charsets.UTF_8))
+                    val timer = getSharedPreferences("pomodoro_sync_prefs", MODE_PRIVATE)
+                    if (timer.getString("session_id", null) == incidentId && incidents.status(incidentId) != "OPEN") {
+                        ComplicationUpdates.timer(this)
+                    }
+                    // Older phone versions use the status as the distraction command's receipt.
+                    val outbox = WearCommandOutbox(this, Wearable.getNodeClient(this), Wearable.getMessageClient(this))
+                    if (outbox.records.value.any { it.id == incidentId && it.path == IncidentProtocol.MARK }) {
+                        outbox.acknowledge(incidentId)
+                    }
                 }
                 "/pomodoro/custom_text" -> {
                     val customText = String(payload)
-                    Log.d(TAG, "Received custom text via message: $customText")
                     getSharedPreferences("pomodoro_sync_prefs", MODE_PRIVATE)
                         .edit()
                         .putString("custom_text", customText)
                         .commit()
                     ComplicationUpdates.text(this)
                 }
-                "/panic/trigger" -> dispatchAlert("panic", envelope?.id) { token ->
-                    val intent = Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        putExtra("FORCE_PANIC_UI", true)
-                        putExtra(WearAlertAcceptance.EXTRA_TOKEN, token)
+                IncidentProtocol.TRIGGER, IncidentProtocol.FRUSTRATION -> {
+                    val panic = messageEvent.path == IncidentProtocol.TRIGGER
+                    val raw = payload.toString(Charsets.UTF_8)
+                    // Old alerts have no incident, time or session. Let the timer snapshot drive legacy panic UI.
+                    if (raw == "TRIGGER_PANIC" || raw == "TRIGGER_FRUSTRATION") return@runCatching
+                    val alert = IncidentProtocol.alert(raw)
+                    if (!incidents.canAlert(alert, panic)) return@runCatching
+                    dispatchAlert(if (panic) "panic" else "frustration", alert.incidentId) { token ->
+                        startActivity(Intent(this, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            putExtra(if (panic) "FORCE_PANIC_UI" else "TRIGGER_FRUSTRATION", true)
+                            putExtra(WearIncidentStore.EXTRA_ALERT, raw)
+                            putExtra(WearAlertAcceptance.EXTRA_TOKEN, token)
+                        })
                     }
-                    startActivity(intent)
-                    Log.d(TAG, "Successfully started Wear MainActivity to trigger active intervention.")
-                }
-                "/panic/frustration" -> dispatchAlert("frustration", envelope?.id) { token ->
-                    val intent = Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        putExtra("TRIGGER_FRUSTRATION", true)
-                        putExtra(WearAlertAcceptance.EXTRA_TOKEN, token)
-                    }
-                    startActivity(intent)
-                    Log.d(TAG, "Successfully started Wear MainActivity for Frustration Interception.")
                 }
                 else -> if (envelope != null) error("Unsupported sync path ${messageEvent.path}")
             }

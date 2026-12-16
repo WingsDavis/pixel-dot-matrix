@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -16,6 +18,7 @@ import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Spa
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -32,6 +35,7 @@ import com.example.ui.theme.CardWhite
 import com.example.ui.theme.TealAccent
 import java.text.SimpleDateFormat
 import com.example.core.protection.DomainProfileStore
+import com.example.core.protection.DomainRules
 
 @Composable
 fun DefenseScreen(viewModel: PomodoroViewModel) {
@@ -39,6 +43,7 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
     val activeAudit by viewModel.activeIncidentAudit.collectAsState()
     val predictiveText by viewModel.predictiveVulnerabilityText.collectAsState()
     val isDnsActive by viewModel.isDnsSinkholeActive.collectAsState()
+    val vpnStatus by viewModel.vpnStatus.collectAsState()
     val panicLogs by viewModel.panicLogs.collectAsState()
     val domainStore = remember { DomainProfileStore(context) }
     var domains by remember { mutableStateOf(domainStore.activeDomains().sorted()) }
@@ -46,15 +51,32 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
     var profiles by remember { mutableStateOf(domainStore.profiles()) }
     var activeProfileId by remember { mutableStateOf(domainStore.activeProfileId()) }
     var profileName by remember { mutableStateOf("") }
+    var protectionError by remember { mutableStateOf<String?>(null) }
     var autoFocus by remember { mutableStateOf(domainStore.autoActivateDuringFocus()) }
     var unblockUntil by remember { mutableStateOf(domainStore.unblockUntil()) }
     var unblockRemainingMs by remember { mutableStateOf((unblockUntil - System.currentTimeMillis()).coerceAtLeast(0L)) }
+    fun changeProtection(change: () -> Unit) {
+        runCatching {
+            change()
+            profiles = domainStore.profiles()
+            activeProfileId = domainStore.activeProfileId()
+            domains = domainStore.activeDomains().sorted()
+            unblockUntil = domainStore.unblockUntil()
+            unblockRemainingMs = (unblockUntil - System.currentTimeMillis()).coerceAtLeast(0)
+            protectionError = null
+        }.onFailure { protectionError = it.message ?: "Could not save protection settings" }
+    }
+    var requestingAutomatic by rememberSaveable { mutableStateOf(false) }
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.setDnsSinkholeEnabled(context, true)
-        }
+            if (requestingAutomatic) changeProtection {
+                domainStore.setAutoActivateDuringFocus(true)
+                autoFocus = true
+            } else viewModel.setDnsSinkholeEnabled(context, true)
+        } else protectionError = "VPN access was not granted. DNS filtering is off."
+        requestingAutomatic = false
     }
 
     LaunchedEffect(unblockUntil) {
@@ -127,21 +149,18 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
             BentoCard(modifier = Modifier.fillMaxWidth(), color = CardWhite, shape = RoundedCornerShape(8.dp)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Protection profiles", fontWeight = FontWeight.Bold, color = CardBlack)
+                    Text(vpnStatus.message, color = CardBlack, fontSize = 12.sp)
+                    protectionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     profiles.forEach { profile ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(profile.name, color = CardBlack, fontSize = 12.sp, fontWeight = if (profile.id == activeProfileId) FontWeight.Bold else FontWeight.Normal)
+                            Text(profile.name, modifier = Modifier.weight(1f), color = CardBlack, fontSize = 12.sp, fontWeight = if (profile.id == activeProfileId) FontWeight.Bold else FontWeight.Normal)
                             Row {
                                 TextButton(onClick = {
-                                    domainStore.selectProfile(profile.id)
-                                    activeProfileId = profile.id
-                                    domains = domainStore.activeDomains().sorted()
+                                    changeProtection { domainStore.selectProfile(profile.id) }
                                 }) { Text(if (profile.id == activeProfileId) "Active" else "Use") }
                                 if (profile.id != DomainProfileStore.DEFAULT_PROFILE_ID) {
                                     TextButton(onClick = {
-                                        domainStore.deleteProfile(profile.id)
-                                        profiles = domainStore.profiles()
-                                        activeProfileId = domainStore.activeProfileId()
-                                        domains = domainStore.activeDomains().sorted()
+                                        changeProtection { domainStore.deleteProfile(profile.id) }
                                     }) { Text("Delete") }
                                 }
                             }
@@ -155,19 +174,22 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedButton(onClick = {
-                        if (profileName.isNotBlank()) {
+                        changeProtection {
                             val profile = domainStore.saveProfile(profileName, domains)
                             domainStore.selectProfile(profile.id)
                             profiles = domainStore.profiles()
                             activeProfileId = profile.id
                             profileName = ""
                         }
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Save current domains as profile") }
+                    }, enabled = profileName.trim().isNotEmpty() && profileName.trim().length <= 64 && profileName.none(Char::isISOControl), modifier = Modifier.fillMaxWidth()) { Text("Save current domains as profile") }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("Enable during Focus", color = CardBlack, fontSize = 12.sp)
-                        Switch(checked = autoFocus, onCheckedChange = {
-                            autoFocus = it
-                            domainStore.setAutoActivateDuringFocus(it)
+                        Switch(checked = autoFocus, onCheckedChange = { enabled ->
+                            val consent = if (enabled) VpnService.prepare(context) else null
+                            if (consent != null) {
+                                requestingAutomatic = true
+                                vpnPermissionLauncher.launch(consent)
+                            } else changeProtection { domainStore.setAutoActivateDuringFocus(enabled); autoFocus = enabled }
                         })
                     }
                     Text("Blocked domains", fontWeight = FontWeight.Bold, color = CardBlack)
@@ -175,19 +197,21 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
                         value = newDomain,
                         onValueChange = { newDomain = it },
                         label = { Text("Domain") },
+                        isError = newDomain.isNotBlank() && DomainRules.normalize(newDomain) == null,
+                        supportingText = { if (newDomain.isNotBlank() && DomainRules.normalize(newDomain) == null) Text("Enter a domain such as example.com") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Button(onClick = {
-                        if (domainStore.addDomain(newDomain)) {
+                        changeProtection { if (domainStore.addDomain(newDomain)) {
                             domains = domainStore.activeDomains().sorted()
                             newDomain = ""
-                        }
-                    }) { Text("Add domain") }
+                        } }
+                    }, enabled = DomainRules.normalize(newDomain) != null) { Text("Add domain") }
                     domains.forEach { domain ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(domain, color = CardBlack, fontSize = 12.sp)
-                            TextButton(onClick = { domainStore.removeDomain(domain); domains = domainStore.activeDomains().sorted() }) {
+                            Text(domain, modifier = Modifier.weight(1f), color = CardBlack, fontSize = 12.sp)
+                            TextButton(onClick = { changeProtection { domainStore.removeDomain(domain) } }) {
                                 Text("Remove")
                             }
                         }
@@ -196,9 +220,7 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
                         Text("Protection resumes in ${unblockRemainingMs / 60_000}:${"%02d".format((unblockRemainingMs / 1_000) % 60)}", color = Color(0xFFFF3B30), fontSize = 12.sp)
                     }
                     OutlinedButton(onClick = {
-                        unblockUntil = System.currentTimeMillis() + 10 * 60 * 1000L
-                        unblockRemainingMs = 10 * 60 * 1000L
-                        viewModel.temporarilyUnblockDomains(10 * 60 * 1000L)
+                        changeProtection { viewModel.temporarilyUnblockDomains(10 * 60 * 1000L) }
                     }, modifier = Modifier.fillMaxWidth()) {
                         Text("Unblock for 10 minutes")
                     }
@@ -233,7 +255,7 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
                         Column {
                             Text("Local DNS Sinkhole", style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp), color = CardBlack)
                             Text(
-                                "Air-gap distraction domains natively.",
+                                "Allowed DNS queries go to Google Public DNS (8.8.8.8).",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = CardBlack.copy(alpha = 0.7f)
                             )
@@ -284,9 +306,9 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
                         }
                         Spacer(modifier = Modifier.width(16.dp))
                         Column {
-                            Text("Frustration Interception", style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp), color = CardBlack)
+                            Text("Break reminder", style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp), color = CardBlack)
                             Text(
-                                "Uses Pixel Watch 3 HRV via Wear OS",
+                                "Records a frustration event and sends a reminder to your watch.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = CardBlack.copy(alpha = 0.7f)
                             )
@@ -294,7 +316,7 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
                     }
                     Spacer(modifier = Modifier.height(24.dp))
                     BentoPillButton(
-                        text = "SIMULATE HRV SPIKE",
+                        text = "Send reminder",
                         color = CardBlack,
                         contentColor = CardWhite,
                         onClick = { viewModel.triggerFrustrationAlert() }
@@ -319,36 +341,38 @@ fun DefenseScreen(viewModel: PomodoroViewModel) {
                 Text("No incidents recorded. Stay focused.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
-            items(panicLogs.sortedByDescending { it.timestamp }) { log ->
-                IncidentLogItem(log)
+            items(panicLogs.sortedByDescending { it.timestamp }, key = { it.incidentId }) { log ->
+                IncidentLogItem(log, onEdit = { viewModel.openIncidentAudit(log.incidentId) })
             }
         }
     }
 }
 
 @Composable
-fun IncidentLogItem(log: PanicLogEntity) {
+fun IncidentLogItem(log: PanicLogEntity, onEdit: () -> Unit = {}) {
     val formatter = remember { SimpleDateFormat("MMM dd, HH:mm", java.util.Locale.getDefault()) }
     val dateString = formatter.format(java.util.Date(log.timestamp))
 
     BentoCard(
         modifier = Modifier.fillMaxWidth(),
         color = CardWhite,
-        shape = RoundedCornerShape(32.dp)
+        shape = RoundedCornerShape(8.dp)
     ) {
-        Column(modifier = Modifier.padding(24.dp)) {
-            Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                Text(dateString, style = MaterialTheme.typography.titleMedium, color = CardBlack)
-                if (log.targetApp != null) {
-                    Text(log.targetApp, color = CardBlack.copy(alpha = 0.5f), style = MaterialTheme.typography.titleMedium)
-                } else {
-                    Text("UNRESOLVED", color = CardBlack.copy(alpha = 0.5f), style = MaterialTheme.typography.titleMedium)
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text(dateString, style = MaterialTheme.typography.titleMedium, color = CardBlack)
+                    Text("${log.incidentType.replace('_', ' ')} | ${log.sourceDevice} | ${log.incidentStatus.replace('_', ' ')}",
+                        color = CardBlack.copy(alpha = 0.7f), fontSize = 12.sp)
                 }
+                TextButton(onClick = onEdit) { Text("Edit") }
             }
+            log.targetApp?.takeIf { it.isNotBlank() }?.let { Text(it, color = CardBlack) }
             if (log.triggerReason != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text("Reason: ${log.triggerReason}", style = MaterialTheme.typography.bodyLarge, color = CardBlack.copy(alpha = 0.7f))
             }
+            log.forensicNotes?.takeIf { it.isNotBlank() }?.let { Text(it, color = CardBlack.copy(alpha = 0.7f), maxLines = 3) }
         }
     }
 }
@@ -359,50 +383,32 @@ fun IncidentAuditDialog(
     onSubmit: (String, String, String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var app by remember { mutableStateOf("") }
-    var reason by remember { mutableStateOf("") }
-    var notes by remember { mutableStateOf("") }
-
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Distraction Audit", style = MaterialTheme.typography.titleLarge) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("A breach was detected. Let's perform a forensic breakdown to improve your threat model.", fontSize = 13.sp)
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = app,
-                    onValueChange = { app = it },
-                    label = { Text("Target App / Website") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp)
-                )
-                OutlinedTextField(
-                    value = reason,
-                    onValueChange = { reason = it },
-                    label = { Text("Reason (Bored, Bug, etc.)") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp)
-                )
-            }
-        },
-        confirmButton = {
-            BentoPillButton(
-                onClick = { onSubmit(app, reason, notes) },
-                color = CardBlack,
-                contentColor = CardWhite,
-                text = "SUBMIT"
-            )
-        },
-        dismissButton = {
-            BentoPillButton(
-                onClick = onDismiss,
-                color = CardWhite,
-                contentColor = CardBlack,
-                text = "SKIP"
-            )
-        },
+        title = { Text("Incident Details", style = MaterialTheme.typography.titleLarge) },
+        text = { IncidentForm(audit, onSubmit, onDismiss) },
+        confirmButton = {},
         containerColor = MaterialTheme.colorScheme.background,
-        shape = RoundedCornerShape(24.dp)
+        shape = RoundedCornerShape(8.dp)
     )
+}
+
+@Composable
+internal fun IncidentForm(
+    audit: PanicLogEntity, onSubmit: (String, String, String) -> Unit, onDismiss: () -> Unit
+) {
+    var app by rememberSaveable(audit.incidentId) { mutableStateOf(audit.targetApp.orEmpty()) }
+    var reason by rememberSaveable(audit.incidentId) { mutableStateOf(audit.triggerReason.orEmpty()) }
+    var notes by rememberSaveable(audit.incidentId) { mutableStateOf(audit.forensicNotes.orEmpty()) }
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(app, { app = it }, label = { Text("App or website") }, singleLine = true)
+        OutlinedTextField(reason, { reason = it }, label = { Text("Reason") }, singleLine = true)
+        OutlinedTextField(notes, { notes = it }, label = { Text("Notes") }, minLines = 3)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(onClick = onDismiss) {
+                Text(if (audit.incidentStatus in setOf("PENDING_DETAIL", "OPEN")) "Dismiss" else "Cancel")
+            }
+            Button(onClick = { onSubmit(app, reason, notes) }) { Text("Save") }
+        }
+    }
 }

@@ -100,6 +100,9 @@ private class FakeSyncOutboxDao : SyncOutboxDao {
         items.entries.removeAll { it.value.status == "APPLIED" && it.value.updatedAt < before }
     }
     override suspend fun clearAll() = update { items.clear() }
+    override suspend fun clearIncidents() = update {
+        items.entries.removeAll { it.value.path in setOf("/panic/trigger", "/panic/frustration", "/incident/status") }
+    }
 
     private inline fun update(block: () -> Unit) {
         block()

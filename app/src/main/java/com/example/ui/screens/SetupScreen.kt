@@ -32,7 +32,10 @@ import com.example.ui.viewmodel.PomodoroViewModel
 import com.example.ui.components.BentoCard
 import com.example.ui.components.BentoPillButton
 import com.example.ui.components.BackupControls
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.core.app.NotificationManagerCompat
+import com.example.ui.viewmodel.PrivacyData
+import com.example.core.sync.SensorAccess
 import com.example.ui.theme.CardBlack
 import com.example.ui.theme.CardWhite
 import com.example.ui.theme.TealAccent
@@ -46,12 +49,10 @@ fun SetupScreen(
     val sessions by viewModel.sessionLogs.collectAsState()
     val incidents by viewModel.panicLogs.collectAsState()
     val syncItems by viewModel.syncOutboxItems.collectAsState(initial = emptyList())
-    val connectedWatchCount by viewModel.connectedWatchCount.collectAsState()
     val isDnsActive by viewModel.isDnsSinkholeActive.collectAsState()
-    var deleteTarget by remember { mutableStateOf<String?>(null) }
-    var deleting by remember { mutableStateOf(false) }
-    var deletionMessage by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
+    var deleteTarget by remember { mutableStateOf<PrivacyData?>(null) }
+    val deletion by viewModel.deletionState.collectAsState()
+    val watch by viewModel.watchPrivacy.collectAsState()
 
     val timerSettings by viewModel.timerSettings.collectAsState()
     val focusMin = timerSettings.focusDurationSeconds / 60
@@ -94,37 +95,27 @@ fun SetupScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted -> hasNotificationPermission = granted }
 
-    // Polling for overlay permission if the user goes to settings and back
-    LaunchedEffect(Unit) {
-        while (true) {
-            hasOverlayPermission = Settings.canDrawOverlays(context)
-            hasActivityRecognitionPermission = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
-            } else true
-            hasNotificationPermission = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            } else true
-            kotlinx.coroutines.delay(1500)
-        }
+    LifecycleResumeEffect(context) {
+        hasOverlayPermission = Settings.canDrawOverlays(context)
+        hasActivityRecognitionPermission = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
+        hasNotificationPermission = NotificationManagerCompat.from(context).areNotificationsEnabled()
+        viewModel.refreshWatchPrivacy()
+        onPauseOrDispose { }
     }
 
     deleteTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { if (!deleting) deleteTarget = null },
-            title = { Text("Delete local data?") },
-            text = { Text("This removes $target from this phone and cannot be undone.") },
+            onDismissRequest = { deleteTarget = null },
+            title = { Text(target.title + "?") },
+            text = { Text(target.detail + " This cannot be undone.") },
             confirmButton = {
-                TextButton(enabled = !deleting, onClick = {
-                    deleting = true
-                    scope.launch {
-                        deletionMessage = runCatching { viewModel.deleteLocalData(target) }
-                            .getOrElse { "Could not complete deletion: ${it.message.orEmpty()}" }
-                        deleting = false
-                        deleteTarget = null
-                    }
-                }) { Text("Delete", color = Color(0xFFFF5252)) }
+                TextButton(enabled = !deletion.busy, onClick = {
+                    deleteTarget = null
+                    viewModel.deletePrivacyData(target)
+                }) { Text("Confirm", color = Color(0xFFFF5252)) }
             },
-            dismissButton = { TextButton(enabled = !deleting, onClick = { deleteTarget = null }) { Text("Cancel") } }
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } }
         )
     }
 
@@ -422,7 +413,7 @@ fun SetupScreen(
                 Text("Physical activity: ${if (hasActivityRecognitionPermission) "allowed" else "not allowed"}", color = CardWhite, fontSize = 12.sp)
                 Text("Notifications: ${if (hasNotificationPermission) "allowed" else "not allowed"}", color = CardWhite, fontSize = 12.sp)
                 Text("DNS protection: ${if (isDnsActive) "active" else "inactive"}", color = CardWhite, fontSize = 12.sp)
-                Text("Wear connection: ${if (connectedWatchCount > 0) "$connectedWatchCount connected" else "disconnected"}", color = CardWhite, fontSize = 12.sp)
+                Text("Wear connection: ${when (val count = watch.connected) { null -> "not verified"; 0 -> "disconnected"; else -> "$count connected" }}", color = CardWhite, fontSize = 12.sp)
                 Text("Stored locally: ${sessions.size} sessions · ${incidents.size} incidents · ${syncItems.size} sync records", color = CardWhite.copy(alpha = 0.7f), fontSize = 11.sp)
                 Text("Task names are stored with session history and are removed with it.", color = CardWhite.copy(alpha = 0.55f), fontSize = 10.sp)
                 if (!hasNotificationPermission && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
@@ -430,26 +421,25 @@ fun SetupScreen(
                         Text("Allow notifications")
                     }
                 }
-                OutlinedButton(onClick = { deleteTarget = "session history" }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Delete session history (${sessions.size})")
+                Text(
+                    watch.report?.let { "Watch sensors: heart rate ${sensorLabel(it.heart)} · steps ${sensorLabel(it.steps)}" }
+                        ?: "Watch sensor status unavailable. Connect one compatible watch to check.",
+                    color = CardWhite, fontSize = 12.sp
+                )
+                OutlinedButton(onClick = viewModel::refreshWatchPrivacy, enabled = !deletion.busy) {
+                    Text("Refresh watch sensor status")
                 }
-                OutlinedButton(onClick = { deleteTarget = "incident history" }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Delete incident history (${incidents.size})")
+                for (target in PrivacyData.entries) {
+                    OutlinedButton(
+                        onClick = { deleteTarget = target },
+                        enabled = !deletion.busy && (target.watchAction == null || watch.report != null && watch.connected == 1),
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(target.title) }
                 }
-                OutlinedButton(onClick = { deleteTarget = "tasks" }, modifier = Modifier.fillMaxWidth()) { Text("Delete all tasks") }
-                OutlinedButton(onClick = { deleteTarget = "timer and daily target preferences" }, modifier = Modifier.fillMaxWidth()) { Text("Reset timer & target preferences") }
-                OutlinedButton(onClick = { deleteTarget = "watch face preferences" }, modifier = Modifier.fillMaxWidth()) { Text("Delete face preferences & presets") }
-                OutlinedButton(onClick = { deleteTarget = "custom logo media" }, modifier = Modifier.fillMaxWidth()) { Text("Reset custom logo only") }
-                OutlinedButton(onClick = { deleteTarget = "pending sync operations" }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Delete sync queue (${syncItems.size})")
+                if (deletion.busy) Text("Applying privacy action…", color = CardWhite)
+                deletion.message?.let {
+                    Text(it, color = if (deletion.failed) Color(0xFFFF9898) else CardWhite, fontSize = 12.sp)
                 }
-                OutlinedButton(onClick = { deleteTarget = "watch artwork and face settings" }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Delete watch artwork & face settings")
-                }
-                OutlinedButton(onClick = { deleteTarget = "protection profiles" }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Delete protection profiles")
-                }
-                deletionMessage?.let { Text(it, color = CardWhite, fontSize = 12.sp) }
                 OutlinedButton(onClick = {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/WingsDavis/pixel-dot-matrix")))
                 }, modifier = Modifier.fillMaxWidth()) { Text("View source repository") }
@@ -477,4 +467,12 @@ private fun TimerPreferenceSwitch(
         Text(text = title, fontSize = 13.sp, color = CardBlack)
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
+}
+
+
+private fun sensorLabel(access: SensorAccess): String = when (access) {
+    SensorAccess.UNAVAILABLE -> "unavailable"
+    SensorAccess.DENIED -> "not allowed"
+    SensorAccess.IDLE -> "allowed, idle"
+    SensorAccess.ACTIVE -> "in use"
 }

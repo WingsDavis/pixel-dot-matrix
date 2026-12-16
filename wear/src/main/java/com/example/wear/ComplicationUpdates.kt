@@ -20,7 +20,9 @@ internal object ComplicationUpdates {
         val seconds = (values["seconds_remaining"] as? Int ?: 0).coerceIn(0, 86_400)
         val anchor = (values["timer_updated_at"] as? Long ?: 0L).coerceIn(0L, Long.MAX_VALUE - 86_400_000L)
         val time = if (running) anchor / 1000 + seconds else seconds.toLong()
-        val key = listOf(values["state"], running, time, values["focus_duration"],
+        val outcome = if (values["state"] == "PANIC_MODE") (values["session_id"] as? String)
+            ?.let(WearIncidentStore(context)::status) else null
+        val key = listOf(values["state"], outcome, running, time, values["focus_duration"],
             values["short_break_duration"], values["long_break_duration"],
             values["long_break_cadence"], values["completed_focus_sessions"])
         requestChanged(context, "timer", key, timerProviders)
@@ -43,6 +45,14 @@ internal object ComplicationUpdates {
         val visible = context.getSharedPreferences("watchface_config_prefs", Context.MODE_PRIVATE).getBoolean("show_panic_logo", true)
         requestChanged(context, "logo", listOf(visible, WearLogoStore(context).revision(), file.exists(), file.length(), file.lastModified()),
             listOf(LogoComplicationService::class.java))
+    }
+
+    @Synchronized
+    fun clearHeartRate(context: Context) {
+        previous.remove(context.packageName to "heart_rate")
+        lastHeartRateUpdate = Long.MIN_VALUE
+        ComplicationDataSourceUpdateRequester.create(context, ComponentName(context, CustomTextComplicationService::class.java))
+            .requestUpdateAll()
     }
 
     @Synchronized

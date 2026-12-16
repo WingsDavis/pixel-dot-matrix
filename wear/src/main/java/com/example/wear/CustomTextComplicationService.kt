@@ -40,7 +40,8 @@ class CustomTextComplicationService : SuspendingComplicationDataSourceService() 
         val nextPhase = if (timer.state == "FOCUS") "BREAK" else "FOCUS"
         val isActive = timer.isRunning || timer.state == "PANIC_MODE"
         val dailyGoal = if (leftSlotMode == "daily_target") WearDailyFocusGoal.read(this, now) else null
-        val heartRateAt = if (leftSlotMode == "heart_rate") prefs.getLong("current_hr_at", 0L) else 0L
+        val heartRateAt = if (leftSlotMode == "heart_rate" && WearSensorPrivacy.checkHeartPermission(this))
+            prefs.getLong("current_hr_at", 0L) else 0L
         val heartRate = if (heartRateAt in 1L..now && now - heartRateAt < 300_000L) {
             prefs.getInt("current_hr", 0).takeIf { it > 0 }
         } else null

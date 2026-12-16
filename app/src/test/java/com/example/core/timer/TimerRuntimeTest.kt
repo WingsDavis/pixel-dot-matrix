@@ -11,8 +11,10 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.goal.DailyFocusGoalSettings
 import com.example.core.goal.DailyFocusGoalStore
+import com.example.core.protection.DomainProfileStore
 import com.example.core.sync.TimerAuthority
 import com.example.core.sync.TimerCommand
+import com.example.core.sync.IncidentProtocol
 import com.example.core.sync.TimerSnapshot
 import com.example.core.sync.TimerSnapshotStore
 import com.example.core.sync.WearCommandProtocol
@@ -57,7 +59,7 @@ class TimerRuntimeTest {
     @Before
     fun prepare() {
         TimerRuntime.clearForTest()
-        listOf("timer_authority_snapshot", "panic_runtime", "task_selection").forEach {
+        listOf("timer_authority_snapshot", "panic_runtime", "task_selection", "domain_profiles").forEach {
             context.getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().commit()
         }
         database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
@@ -74,17 +76,53 @@ class TimerRuntimeTest {
         settings: TimerSettings = TimerSettings(transitionSoundEnabled = false, transitionHapticEnabled = false),
         store: TimerSnapshotStore = TimerSnapshotStore(context),
         startHost: (Context) -> Unit = {},
-        acknowledgement: suspend (com.example.core.sync.SyncAppliedAck) -> Unit = {}
+        acknowledgement: suspend (com.example.core.sync.SyncAppliedAck) -> Unit = {},
+        protection: (Context, Boolean) -> Unit = { _, _ -> }
     ): TimerRuntime {
         TimerSettingsStore(context).write(settings)
         DailyFocusGoalStore(context).save(DailyFocusGoalSettings(enabled = true))
         return TimerRuntime(context, database, startHost, { elapsed }, store,
-            { transition, _ -> alerts += transition }, { tileRefreshes++ }, acknowledgement).also {
+            { transition, _ -> alerts += transition }, { tileRefreshes++ }, acknowledgement, protection).also {
             runtime = it
             TimerRuntime.installForTest(it)
             it.awaitReady()
             withContext(Dispatchers.Main.immediate) { }
         }
+    }
+
+    @Test fun focusProtectionWorksWithoutViewModelAndReactsToPreferencesPauseAndManualOverride() = runRuntimeTest {
+        val requests = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+        val timer = create(protection = { _, enabled -> requests += enabled })
+        val profiles = DomainProfileStore(context)
+        suspend fun await(expected: Boolean) = withTimeout(5_000) {
+            while (requests.lastOrNull() != expected) delay(5)
+        }
+        await(false)
+        profiles.setAutoActivateDuringFocus(true)
+        delay(20)
+        assertFalse(requests.last())
+        timer.apply(TimerCommand(action = "START_FOCUS", baseRevision = -1))
+        await(true)
+        timer.apply(TimerCommand(action = "PAUSE", baseRevision = -1))
+        await(false)
+        timer.apply(TimerCommand(action = "START", baseRevision = -1))
+        await(true)
+        timer.setDnsProtectionEnabled(false).join()
+        await(false)
+        delay(20)
+        assertFalse(profiles.shouldProtect(true, timer.syncManager.currentTimerSnapshot().sessionId))
+        timer.apply(TimerCommand(action = "START_SHORT_BREAK", baseRevision = -1))
+        timer.apply(TimerCommand(action = "START_FOCUS", baseRevision = -1))
+        await(true)
+        profiles.setAutoActivateDuringFocus(false)
+        await(false)
+        timer.close()
+        profiles.setAutoActivateDuringFocus(true)
+        requests.clear()
+        val restored = create(protection = { _, enabled -> requests += enabled })
+        await(true)
+        assertTrue(restored.engine.isRunning.value)
+        restored.close()
     }
 
     @Test fun restartingTheSamePhaseGetsANewWarningSessionButPauseResumeAndDuplicatesDoNot() = runRuntimeTest {
@@ -185,6 +223,86 @@ class TimerRuntimeTest {
         data.putString("command_id", "different")
         assertFalse(timer.applyDurableCommand(WearCommandProtocol.COMMAND_PREFIX + "denied-start", data)!!.applied)
         timer.close()
+    }
+
+    private suspend fun TimerRuntime.wearEvent(path: String, commandId: String, payload: String, time: Long) =
+        applyDurableCommand(WearCommandProtocol.COMMAND_PREFIX + commandId, DataMap().apply {
+            putInt("schema_version", 1)
+            putString("command_id", commandId)
+            putString("path", path)
+            putLong("created_at", time)
+            putByteArray("payload", TimerCommand(commandId, payload, -1).encode())
+        })!!
+
+    @Test fun panicUsesStableIdentityAcrossRoutesAndDoesNotReopenAfterRecoveryOrDismissal() = runRuntimeTest {
+        val timer = create()
+        val time = System.currentTimeMillis() - 30_000
+        val trigger = IncidentProtocol.panicAction(true, "panic-a", time)
+        timer.receiveMessage(IncidentProtocol.TRIGGER, "watch", TimerCommand("delivery-a", trigger, -1).encode()).join()
+        assertTrue(timer.wearEvent(IncidentProtocol.TRIGGER, "delivery-a", trigger, time).applied)
+        val row = database.panicDao().snapshot().single()
+        assertEquals("panic-a", row.incidentId)
+        assertEquals("WEAR", row.sourceDevice)
+        assertEquals(time, row.timestamp)
+        assertNull(row.heartRateSpike)
+        assertEquals(row.incidentId, timer.syncManager.currentTimerSnapshot().sessionId)
+        assertEquals(PomodoroState.PANIC_MODE, timer.engine.currentState.value)
+        val resolve = IncidentProtocol.panicAction(false, row.incidentId, time)
+        assertTrue(timer.wearEvent(IncidentProtocol.RESOLVE, "recovery", resolve, time).applied)
+        val audit = timer.activeIncidentAudit.value!!
+        assertEquals(IncidentStatus.PENDING_DETAIL, audit.incidentStatus)
+        timer.finishAudit(audit, false).join()
+        assertTrue(timer.wearEvent(IncidentProtocol.TRIGGER, "different-delivery", trigger, time).applied)
+        assertNotEquals(PomodoroState.PANIC_MODE, timer.engine.currentState.value)
+        assertEquals(IncidentStatus.DISMISSED, database.panicDao().snapshot().single().incidentStatus)
+        val pending = database.syncOutboxDao().pending()
+        assertFalse(pending.any { it.path == IncidentProtocol.TRIGGER })
+        assertEquals("panic-a|DISMISSED", pending.single { it.path == IncidentProtocol.STATUS }.payload.decodeToString())
+    }
+
+    @Test fun earlierRecoveryCannotResolveAnotherPanicAndLateTriggerIsIgnored() = runRuntimeTest {
+        val timer = create()
+        val time = System.currentTimeMillis()
+        val oldResolve = IncidentProtocol.panicAction(false, "older", time)
+        assertTrue(timer.wearEvent(IncidentProtocol.RESOLVE, "r1", oldResolve, time).applied)
+        assertTrue(timer.wearEvent(IncidentProtocol.TRIGGER, "t1", IncidentProtocol.panicAction(true, "older", time), time).applied)
+        assertEquals(PomodoroState.FOCUS, timer.engine.currentState.value)
+        assertTrue(timer.wearEvent(IncidentProtocol.TRIGGER, "t2", IncidentProtocol.panicAction(true, "newer", time), time).applied)
+        assertTrue(timer.wearEvent(IncidentProtocol.RESOLVE, "r2", oldResolve, time).applied)
+        assertEquals(PomodoroState.PANIC_MODE, timer.engine.currentState.value)
+        assertEquals("newer", timer.syncManager.panicId)
+        assertEquals(IncidentStatus.PENDING_DETAIL, database.panicDao().getByIncidentId("older")!!.incidentStatus)
+        assertFalse(timer.wearEvent(IncidentProtocol.RESOLVE, "bad", "RESOLVE_PANIC|bad/id|1", time).applied)
+        assertEquals(2, database.panicDao().snapshot().size)
+    }
+
+    @Test fun twoOfflineCapturesAreEditableAndLateOutcomesDoNotReopenOrLeakNotes() = runRuntimeTest {
+        val timer = create()
+        val time = System.currentTimeMillis()
+        timer.markDistractionFromWear("one", time)
+        timer.markDistractionFromWear("two", time + 1)
+        assertEquals("one", timer.activeIncidentAudit.value?.incidentId)
+        timer.finishAudit(timer.activeIncidentAudit.value!!.copy(forensicNotes = "private"), true).join()
+        assertEquals("two", timer.activeIncidentAudit.value?.incidentId)
+        timer.finishAudit(timer.activeIncidentAudit.value!!, false).join()
+        assertNull(timer.activeIncidentAudit.value)
+        timer.openIncidentAudit("two").join()
+        timer.finishAudit(timer.activeIncidentAudit.value!!.copy(targetApp = "Editor", forensicNotes = "private"), true).join()
+        assertEquals("Editor", database.panicDao().getByIncidentId("two")!!.targetApp)
+        assertEquals(IncidentStatus.DISMISSED, database.panicDao().getByIncidentId("two")!!.incidentStatus)
+        assertEquals(IncidentStatus.CLOSED, database.panicDao().getByIncidentId("one")!!.incidentStatus)
+        assertTrue(database.syncOutboxDao().pending().none { it.payload.decodeToString().contains("private") })
+        timer.triggerFrustrationAlert().join()
+        val event = database.panicDao().snapshot().single { it.incidentType == "FRUSTRATION" }
+        val alert = database.syncOutboxDao().pending().single { it.path == IncidentProtocol.FRUSTRATION }
+        assertEquals(event.incidentId, IncidentProtocol.alert(alert.payload.decodeToString()).incidentId)
+        for (outcome in listOf("CLOSED", "DISMISSED")) {
+            assertTrue(timer.wearEvent(IncidentProtocol.OUTCOME, "result-$outcome",
+                IncidentProtocol.status(event.incidentId, outcome), time).applied)
+        }
+        assertEquals(IncidentStatus.CLOSED, database.panicDao().getByIncidentId(event.incidentId)!!.incidentStatus)
+        assertFalse(database.syncOutboxDao().pending().any { it.path == IncidentProtocol.FRUSTRATION })
+        assertFalse(timer.wearEvent(IncidentProtocol.OUTCOME, "bad-result", "one|CLOSED", time).applied)
     }
 
     @Test

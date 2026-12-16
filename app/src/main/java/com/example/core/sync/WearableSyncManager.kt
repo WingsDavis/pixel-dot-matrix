@@ -18,7 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.tasks.await
-import java.nio.charset.StandardCharsets
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import android.os.SystemClock
@@ -44,20 +44,21 @@ class WearableSyncManager(
     private val scope: CoroutineScope,
     private val engine: PomodoroEngine,
     private val applyTimerCommand: suspend (TimerCommand) -> SyncAppliedAck,
-    private val timerSnapshotStore: TimerSnapshotStore = TimerSnapshotStore(context)
+    private val timerSnapshotStore: TimerSnapshotStore = TimerSnapshotStore(context),
+    private val database: AppDatabase = AppDatabase.getDatabase(context)
 ) {
     private val watchFaceConfigStore = WatchFaceConfigStore(context)
     val watchFaceConfig = watchFaceConfigStore.config
     val watchFacePresets = watchFaceConfigStore.presets
     val watchFaceRecentColors = watchFaceConfigStore.recentColors
-    val syncOutboxItems by lazy { AppDatabase.getDatabase(context).syncOutboxDao().observeAll() }
+    val syncOutboxItems by lazy { database.syncOutboxDao().observeAll() }
 
     private val dataClient: DataClient by lazy { Wearable.getDataClient(context) }
     private val messageClient: MessageClient by lazy { Wearable.getMessageClient(context) }
     private val nodeClient: NodeClient by lazy { Wearable.getNodeClient(context) }
     private val syncOutbox by lazy {
         SyncOutbox(
-            AppDatabase.getDatabase(context).syncOutboxDao(),
+            database.syncOutboxDao(),
             nodeClient,
             messageClient
         )
@@ -74,15 +75,14 @@ class WearableSyncManager(
     val watchFaceSyncStatus: StateFlow<WatchFaceSyncStatus> = watchFaceTransactions.status
     private val logoSync = WatchFaceLogoSync(context, scope, ::publishLogoOperation)
     val watchFaceLogoState = logoSync.state
-    private val _connectedNodeCount = MutableStateFlow(0)
-    val connectedNodeCount: StateFlow<Int> = _connectedNodeCount.asStateFlow()
 
     private val restoredTimerSnapshot = timerSnapshotStore.load()
     private val timerRevision = AtomicLong(restoredTimerSnapshot?.revision ?: System.currentTimeMillis())
     private var timerSessionId = restoredTimerSnapshot?.sessionId ?: UUID.randomUUID().toString()
     @Volatile
     private var localNodeId = SOURCE_PHONE
-    private var lastPublishedState = engine.currentState.value
+    private var lastPublishedState = restoredTimerSnapshot?.state ?: engine.currentState.value
+    internal var panicId: String? = null
     private var currentSnapshot = restoredTimerSnapshot ?: createTimerSnapshot(timerRevision.get())
     private val dailyFocusGoals = Channel<DailyFocusProgress>(Channel.CONFLATED)
     @Volatile
@@ -116,8 +116,8 @@ class WearableSyncManager(
         replayStoredWatchFaceConfig()
         scope.launch(Dispatchers.IO) {
             while (isActive) {
-                _connectedNodeCount.value = runCatching { nodeClient.connectedNodes.await().size }.getOrDefault(0)
-                if (_connectedNodeCount.value > 0) runCatching { logoSync.retryPending() }.onFailure {
+                val connected = runCatching { withTimeoutOrNull(5_000) { nodeClient.connectedNodes.await().isNotEmpty() } }.getOrNull()
+                if (connected == true) runCatching { logoSync.retryPending() }.onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
                     Log.e(TAG, "Could not retry logo sync", it)
                 }
@@ -144,7 +144,9 @@ class WearableSyncManager(
             kotlin.math.abs(expectedSeconds - engine.secondsRemaining.value) > 1
         val advancesRevision = hasMeaningfulChange || force || commandId != null || newSession
         if (hasPublishedInProcess && !advancesRevision) return
-        if (newSession || advancesRevision && lastPublishedState != engine.currentState.value) {
+        if (engine.currentState.value == PomodoroState.PANIC_MODE && panicId != null) {
+            timerSessionId = requireNotNull(panicId)
+        } else if (newSession || advancesRevision && lastPublishedState != engine.currentState.value) {
             timerSessionId = UUID.randomUUID().toString()
         }
         val snapshot = if (advancesRevision) createTimerSnapshot(timerRevision.get() + 1) else currentSnapshot
@@ -187,51 +189,6 @@ class WearableSyncManager(
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to push state to Wearable Data Layer", e)
             }
-        }
-    }
-
-    /**
-     * Sends a direct message payload. Useful for immediate, non-sticky triggers (like Panic Activation)
-     */
-    fun sendPanicTriggerMessage() {
-        scope.launch(Dispatchers.IO) {
-            try {
-                syncOutbox.enqueue(
-                    PATH_PANIC_TRIGGER,
-                    "TRIGGER_PANIC".toByteArray(StandardCharsets.UTF_8)
-                )
-                Log.d(TAG, "Panic trigger queued for Wear delivery.")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to send panic trigger message", e)
-            }
-        }
-    }
-
-    /**
-     * Sends a direct haptic vibration trigger for Biometric Frustration Interception to the connected Watch.
-     */
-    fun sendFrustrationAlertMessage() {
-        scope.launch(Dispatchers.IO) {
-            try {
-                syncOutbox.enqueue(
-                    PATH_FRUSTRATION_ALERT,
-                    "TRIGGER_FRUSTRATION".toByteArray(StandardCharsets.UTF_8),
-                    coalesceKey = "frustration-alert"
-                )
-                Log.d(TAG, "Frustration alert queued for Wear delivery.")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to send frustration alert message", e)
-            }
-        }
-    }
-
-    fun sendIncidentStatus(incidentId: String, status: String) {
-        scope.launch(Dispatchers.IO) {
-            syncOutbox.enqueue(
-                PATH_INCIDENT_STATUS,
-                "$incidentId|$status".toByteArray(StandardCharsets.UTF_8),
-                coalesceKey = "incident-status-$incidentId"
-            )
         }
     }
 
@@ -358,6 +315,8 @@ class WearableSyncManager(
         if (path == PATH_POMODORO_STATE) {
             if (dataMap.getString(KEY_SOURCE_DEVICE) == SOURCE_PHONE) return false
             val state = PomodoroState.valueOf(dataMap.getString(KEY_STATE) ?: return false)
+            // Panic uses a durable identity-bearing command, never a standalone timer snapshot.
+            if (state == PomodoroState.PANIC_MODE || engine.currentState.value == PomodoroState.PANIC_MODE) return false
             val incoming = TimerSnapshot(
                 revision = dataMap.getLong(KEY_TIMER_REVISION, -1L),
                 sessionId = dataMap.getString(KEY_SESSION_ID) ?: "legacy",
@@ -411,20 +370,20 @@ class WearableSyncManager(
                     }
                 }
             }
-            PATH_PANIC_TRIGGER, PATH_PANIC_RESOLVE, PATH_POMODORO_CONTROL -> {
+            PATH_POMODORO_CONTROL -> {
                 val decoded = TimerCommand.decode(payload) ?: return
-                val command = when (path) {
-                    PATH_PANIC_TRIGGER -> decoded.copy(action = "PANIC", baseRevision = -1)
-                    PATH_PANIC_RESOLVE -> decoded.copy(action = "RESOLVE_PANIC", baseRevision = -1)
-                    else -> decoded
-                }
-                val acknowledgement = applyTimerCommand(command)
-                sendTimerCommandAcknowledgement(sourceNodeId, command.id, acknowledgement.applied, acknowledgement.message)
+                val acknowledgement = applyTimerCommand(decoded)
+                sendTimerCommandAcknowledgement(sourceNodeId, decoded.id, acknowledgement.applied, acknowledgement.message)
             }
         }
     }
 
     fun currentTimerSnapshot(): TimerSnapshot = currentSnapshot
+
+    internal suspend fun watchPrivacy(action: String = WatchPrivacyReport.READ): WatchPrivacyState =
+        queryWatchPrivacy(action, { nodeClient.connectedNodes.await().map { it.id } }) { node, request ->
+            messageClient.sendRequest(node, WatchPrivacyReport.PATH, request).await()
+        }
 
     fun wasCommandApplied(id: String): Boolean = timerSnapshotStore.wasCommandApplied(id)
 
@@ -443,7 +402,13 @@ class WearableSyncManager(
         scope.launch(Dispatchers.IO) { syncOutbox.flush() }
     }
 
-    private fun sendTimerCommandAcknowledgement(
+    internal suspend fun clearSyncRecords(block: suspend () -> Unit) {
+        check(withTimeoutOrNull(10_000) { syncOutbox.clear(block); true } == true) {
+            "Sync is still running. Try clearing records again."
+        }
+    }
+
+    internal fun sendTimerCommandAcknowledgement(
         sourceNodeId: String,
         commandId: String,
         applied: Boolean,

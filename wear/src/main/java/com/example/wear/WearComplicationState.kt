@@ -31,6 +31,8 @@ data class WearComplicationState(
             val prefs = context.getSharedPreferences("pomodoro_sync_prefs", Context.MODE_PRIVATE)
             val storedState = prefs.getString("state", "FOCUS")
                 ?.takeIf { it in setOf("FOCUS", "SHORT_BREAK", "LONG_BREAK", "PANIC_MODE") }
+                ?.takeUnless { state -> state == "PANIC_MODE" && prefs.getString("session_id", null)
+                    ?.let(WearIncidentStore(context)::status)?.let { it != "OPEN" } == true }
             val state = storedState ?: "FOCUS"
             val duration = when (state) {
                 "SHORT_BREAK" -> prefs.getInt("short_break_duration", 300).takeIf { it in 60..1500 } ?: 300

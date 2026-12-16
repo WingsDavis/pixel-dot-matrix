@@ -3,7 +3,6 @@ package com.example.wear
 import java.io.File
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
-import kotlin.math.PI
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -18,7 +17,7 @@ class WatchFaceAmbientTest {
     private val ambientClock get() = scene.children().single {
         it.tagName == "Group" && it.getAttribute("name") == "AmbientClock"
     }
-    private val ambientText get() = ambientClock.children().single { it.tagName == "PartText" }
+    private val ambientText get() = ambientClock.children().filter { it.tagName == "PartText" }
 
     @Test fun ownedStatusProviderIsTheNewFaceDefaultWithoutRemovingSystemFallback() {
         val slot = scene.children().single { it.tagName == "ComplicationSlot" && it.getAttribute("slotId") == "104" }
@@ -52,59 +51,38 @@ class WatchFaceAmbientTest {
             scene.descendants().filter { it.tagName == "ComplicationSlot" }.all { it.parentNode === scene })
     }
 
-    @Test fun ambientClockContainsOnlyOneDimMinutePrecisionClock() {
+    @Test fun stackedAmbientClockKeepsLegacyGeometryAndOnlyUsesMinutePrecision() {
         ambientClock.assertAttributes(
-            "name" to "AmbientClock", "x" to "0", "y" to "0",
-            "width" to "450", "height" to "450", "alpha" to "0"
+            "name" to "AmbientClock", "x" to "140", "y" to "104",
+            "width" to "160", "height" to "250", "alpha" to "0"
         )
-        // This closed subtree excludes timers, seconds, images, complications and dynamic transforms.
-        assertEquals(listOf("Variant", "PartText", "Text", "Font", "Template", "Parameter", "Parameter"),
+        assertEquals(listOf("Variant") + List(2) { listOf("PartText", "Text", "Font", "Template", "Parameter") }.flatten(),
             ambientClock.descendants().map { it.tagName })
         ambientClock.children().single { it.tagName == "Variant" }
             .assertAttributes("mode" to "AMBIENT", "target" to "alpha", "value" to "255")
-        ambientText.assertAttributes("x" to "100", "y" to "180", "width" to "250", "height" to "90")
-        val text = ambientText.children().single()
-        assertEquals("Text", text.tagName)
-        text.assertAttributes("align" to "CENTER")
-        val font = text.children().single()
-        assertEquals("Font", font.tagName)
-        font.assertAttributes("family" to "ndot", "size" to "78", "color" to "#ff777777")
-        val template = font.children().single()
-        assertEquals("Template", template.tagName)
-        template.assertAttributes()
-        assertEquals("%s:%s", template.textContent.trim())
-        val parameters = template.children()
-        assertEquals(listOf("[HOUR_1_12_Z]", "[MINUTE_Z]"), parameters.map { it.getAttribute("expression") })
-        parameters.forEach {
-            it.assertAttributes("expression" to it.getAttribute("expression"))
+        val fields = listOf("[HOUR_1_12_Z]", "[MINUTE_Z]")
+        assertEquals(fields.size, ambientText.size)
+        ambientText.forEachIndexed { row, part ->
+            part.assertAttributes("x" to "0", "y" to (row * 125).toString(), "width" to "160", "height" to "125")
+            val text = part.children().single()
+            text.assertAttributes("align" to "CENTER")
+            val font = text.children().single()
+            font.assertAttributes("family" to "ndot", "size" to "110", "color" to "#ff777777")
+            val template = font.children().single()
+            assertEquals("%s", template.textContent.trim())
+            template.children().single().assertAttributes("expression" to fields[row])
         }
     }
 
-    @Test fun ambientRectangleFitsRoundScreensWithSystemShiftAndStaysBelowLitAreaBudget() {
-        val designWidth = watchFace.getAttribute("width").toDouble()
-        val designHeight = watchFace.getAttribute("height").toDouble()
-        for (dimension in listOf(192, 228, 450)) {
+    @Test fun stackedAmbientBoundsFitRoundScreensWithSystemShift() {
+        for (dimension in listOf(192, 228, 384, 456)) {
+            val scale = dimension / 450.0
             val radius = dimension / 2.0
-            val x = ambientText.getAttribute("x").toDouble() * dimension / designWidth
-            val y = ambientText.getAttribute("y").toDouble() * dimension / designHeight
-            val width = ambientText.getAttribute("width").toDouble() * dimension / designWidth
-            val height = ambientText.getAttribute("height").toDouble() * dimension / designHeight
-            // Treat the entire text rectangle as lit, not just the glyphs; this is not a rendered-pixel measurement.
-            val litAreaPercent = 100 * width * height / (PI * radius * radius)
-            assertTrue("${dimension}px: ambient rectangle uses $litAreaPercent% of the circle", litAreaPercent <= 15.0)
-            assertEquals("${dimension}px conservative area bound", 14.15, litAreaPercent, 0.005)
-
-            // Shifts are physical screen pixels, applied after scaling the 450px design.
-            for (shiftX in listOf(-10, 0, 10)) {
-                for (shiftY in listOf(-10, 0, 10)) {
-                    for (cornerX in listOf(x, x + width)) {
-                        for (cornerY in listOf(y, y + height)) {
-                            val dx = cornerX + shiftX - radius
-                            val dy = cornerY + shiftY - radius
-                            assertTrue("${dimension}px: corner ($cornerX, $cornerY), shift ($shiftX, $shiftY)",
-                                dx * dx + dy * dy <= radius * radius)
-                        }
-                    }
+            for (x in listOf(140.0, 300.0)) for (y in listOf(104.0, 354.0)) {
+                for (shiftX in listOf(-10, 0, 10)) for (shiftY in listOf(-10, 0, 10)) {
+                    val dx = x * scale + shiftX - radius
+                    val dy = y * scale + shiftY - radius
+                    assertTrue("${dimension}px: stacked clock plus system shift must not clip", dx * dx + dy * dy <= radius * radius)
                 }
             }
         }

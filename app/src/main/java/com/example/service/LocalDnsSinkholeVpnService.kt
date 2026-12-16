@@ -9,23 +9,29 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.core.protection.DomainProfileStore
 import com.example.core.protection.DomainRules
 import kotlinx.coroutines.*
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import java.net.DatagramPacket
-import java.net.DatagramSocket
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.Closeable
+import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 
 class LocalDnsSinkholeVpnService : VpnService() {
     private val domainProfiles by lazy { DomainProfileStore(this) }
 
-    private var vpnInterface: ParcelFileDescriptor? = null
+    private val lifecycleLock = Any()
+    private var tunnel: DnsTunnel? = null
     private var vpnJob: Job? = null
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -37,14 +43,15 @@ class LocalDnsSinkholeVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1002
         private const val VPN_ADDRESS = "10.0.0.2"
         private const val LOCAL_DNS_ADDRESS = "10.0.0.1"
-        private const val UPSTREAM_DNS_ADDRESS = "8.8.8.8"
-        private const val DNS_PORT = 53
+        private val localDnsAddress = byteArrayOf(10, 0, 0, 1)
+        private val mutableStatus = MutableStateFlow(VpnStatus(VpnState.STOPPED, "DNS filtering stopped. $DNS_ONLY_LIMITS"))
+        val status: StateFlow<VpnStatus> = mutableStatus.asStateFlow()
 
-        // High frequency distraction domains to sinkhole
-        val SINKHOLE_DOMAINS = listOf(
-            "facebook.com", "instagram.com", "tiktok.com", "twitter.com", "x.com",
-            "reddit.com", "youtube.com", "news.google.com"
-        )
+        internal fun startDenied() {
+            if (mutableStatus.value.state !in setOf(VpnState.ACTIVE, VpnState.REVOKED)) {
+                mutableStatus.value = VpnStatus(VpnState.FAILED, "DNS filtering did not start. Check VPN access and try again.")
+            }
+        }
     }
 
     override fun onCreate() {
@@ -55,73 +62,137 @@ class LocalDnsSinkholeVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> startVpn()
-            ACTION_STOP -> stopVpn()
+            ACTION_STOP -> finish(VpnState.STOPPED, "DNS filtering stopped.")
+            else -> synchronized(lifecycleLock) { if (tunnel == null) stopSelf() }
         }
-        return START_STICKY
+        // Never resurrect a previously requested VPN without fresh runtime policy/consent.
+        return START_NOT_STICKY
     }
 
-    private fun startVpn() {
-        if (vpnInterface != null) return // Already running
-
-        Log.d(TAG, "Starting Local DNS Sinkhole VPN...")
+    private fun startVpn() = synchronized(lifecycleLock) {
+        if (tunnel != null) return@synchronized
+        publish(VpnState.STARTING, "Starting DNS filtering.")
         try {
-            // Build the local VPN interface
+            // Promote before establishing the interface, not after potentially slow setup.
+            startVpnForeground()
             val builder = Builder()
-                .setSession("Pixel Dot Matrix DNS Protection")
+                .setSession("DNS-only domain filtering")
                 .addAddress(VPN_ADDRESS, 32)
                 .addDnsServer(LOCAL_DNS_ADDRESS)
                 .addRoute(LOCAL_DNS_ADDRESS, 32)
+                .allowFamily(OsConstants.AF_INET6)
+                .setMtu(65535)
+                .setBlocking(false)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)
             }
 
-            vpnInterface = builder.establish()
-
-            startVpnForeground()
-
-            vpnJob = serviceScope.launch {
-                val input = FileInputStream(vpnInterface?.fileDescriptor)
-                val output = FileOutputStream(vpnInterface?.fileDescriptor)
-                val buffer = ByteBuffer.allocate(32768)
-
-                while (isActive && vpnInterface != null) {
-                    try {
-                        val length = input.read(buffer.array())
-                        if (length > 0) {
-                            val packet = buffer.array().copyOf(length)
-                            val response = handleDnsPacket(packet)
-                            if (response != null) {
-                                output.write(response)
-                            }
-                        }
-                        buffer.clear()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Packet loop stopped", e)
-                        break
-                    }
-                }
-            }
-            Log.d(TAG, "VPN Interface established successfully.")
+            val descriptor = builder.establish()
+                ?: throw IOException("VPN consent is missing or was revoked; no interface was established.")
+            val connection = openTunnel(descriptor)
+            tunnel = connection
+            vpnJob = serviceScope.launch { runPacketLoop(connection) }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to establish VPN interface", e)
-            stopVpn()
+            finish(VpnState.FAILED, e.message ?: "DNS filtering could not start.")
         }
     }
 
-    private fun stopVpn() {
-        Log.d(TAG, "Stopping Local DNS Sinkhole VPN...")
+    private fun openTunnel(descriptor: ParcelFileDescriptor): DnsTunnel {
+        var input: ParcelFileDescriptor.AutoCloseInputStream? = null
+        var output: ParcelFileDescriptor.AutoCloseOutputStream? = null
+        try {
+            // Independent descriptor ownership prevents double-closing a shared/reused FD.
+            input = ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.dup(descriptor.fileDescriptor))
+            output = ParcelFileDescriptor.AutoCloseOutputStream(ParcelFileDescriptor.dup(descriptor.fileDescriptor))
+            val forwarder = UdpDnsForwarder(
+                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8)), 53),
+                protectSocket = { protect(it) }
+            )
+            return DnsTunnel(descriptor, input, output, forwarder)
+        } catch (error: Exception) {
+            input.closeQuietly()
+            output.closeQuietly()
+            descriptor.closeQuietly()
+            throw error
+        }
+    }
+
+    private suspend fun runPacketLoop(connection: DnsTunnel) {
+        try {
+            synchronized(lifecycleLock) {
+                if (tunnel !== connection) return
+                if (publish(VpnState.ACTIVE, "DNS filtering active.")) updateNotification()
+            }
+            val buffer = ByteArray(65535)
+            val pollFd = StructPollfd().apply {
+                fd = connection.input.fd
+                events = OsConstants.POLLIN.toShort()
+            }
+            while (currentCoroutineContext().isActive) {
+                // Poll a nonblocking TUN so cancellation cannot strand an old blocking read.
+                val ready = try {
+                    Os.poll(arrayOf(pollFd), 250)
+                } catch (error: ErrnoException) {
+                    if (error.errno == OsConstants.EINTR) continue
+                    throw error
+                }
+                currentCoroutineContext().ensureActive()
+                if (ready == 0) continue
+                val events = pollFd.revents.toInt()
+                if (events and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL) != 0) {
+                    throw IOException("The DNS interface is no longer available.")
+                }
+                if (events and OsConstants.POLLIN == 0) continue
+                val length = try {
+                    Os.read(connection.input.fd, buffer, 0, buffer.size)
+                } catch (error: ErrnoException) {
+                    if (error.errno == OsConstants.EAGAIN || error.errno == OsConstants.EINTR) continue
+                    throw error
+                }
+                if (length < 0) throw IOException("The DNS interface closed unexpectedly.")
+                if (length == 0) {
+                    delay(10)
+                    continue
+                }
+                val response = handleDnsPacket(buffer.copyOf(length), connection) ?: continue
+                currentCoroutineContext().ensureActive()
+                connection.output.write(response)
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            synchronized(lifecycleLock) {
+                if (tunnel === connection) {
+                    Log.e(TAG, "DNS packet worker failed", error)
+                    finish(VpnState.FAILED, error.message ?: "The DNS packet worker stopped.")
+                }
+            }
+        }
+    }
+
+    private fun publish(state: VpnState, message: String): Boolean {
+        val next = VpnStatus(state, "$message $DNS_ONLY_LIMITS")
+        if (mutableStatus.value == next) return false
+        mutableStatus.value = next
+        return true
+    }
+
+    private fun finish(state: VpnState, message: String) = synchronized(lifecycleLock) {
+        publish(state, message)
+        closeTunnel()
+        stopSelf()
+    }
+
+    private fun closeTunnel() {
         vpnJob?.cancel()
         vpnJob = null
-        try {
-            vpnInterface?.close()
-        } catch (e: Exception) {
-            // ignore
-        }
-        vpnInterface = null
+        val connection = tunnel
+        tunnel = null
+        connection?.close()
         @Suppress("DEPRECATION")
         stopForeground(true)
-        stopSelf()
     }
 
     private fun startVpnForeground() {
@@ -137,41 +208,30 @@ class LocalDnsSinkholeVpnService : VpnService() {
         }
     }
 
-    private suspend fun handleDnsPacket(packet: ByteArray): ByteArray? {
-        val parsed = Ipv4UdpDnsPacket.parse(packet) ?: return null
-        if (parsed.destinationPort != DNS_PORT) return null
-
-        val question = DnsMessage.parseQuestion(parsed.payload) ?: return null
+    private fun handleDnsPacket(packet: ByteArray, connection: DnsTunnel): ByteArray? {
+        val parsed = Ipv4UdpDnsPacket.parse(packet, localDnsAddress) ?: return null
+        val question = DnsMessage.parseQuery(parsed.payload) ?: return null
         val shouldBlock = !domainProfiles.isTemporarilyUnblocked() &&
             DomainRules.matches(question.domain, domainProfiles.activeDomains())
 
         val dnsResponse = if (shouldBlock) {
-            Log.d(TAG, "Sinkholed DNS query for ${question.domain}")
-            DnsMessage.buildNxDomainResponse(parsed.payload, question.questionEndOffset)
+            DnsMessage.errorResponse(parsed.payload, 3)
         } else {
-            forwardDnsQuery(parsed.payload)
+            val upstreamResponse = connection.forwarder.forward(parsed.payload)
+            synchronized(lifecycleLock) {
+                if (tunnel === connection) {
+                    val message = if (upstreamResponse == null) "DNS interface active; the last upstream query failed." else "DNS filtering active."
+                    if (publish(VpnState.ACTIVE, message)) updateNotification()
+                }
+            }
+            upstreamResponse ?: DnsMessage.errorResponse(parsed.payload, 2)
         } ?: return null
 
         return parsed.buildUdpResponse(dnsResponse)
     }
 
-    private suspend fun forwardDnsQuery(query: ByteArray): ByteArray? = withContext(Dispatchers.IO) {
-        try {
-            DatagramSocket().use { socket ->
-                protect(socket)
-                socket.soTimeout = 3000
-                val upstream = InetAddress.getByName(UPSTREAM_DNS_ADDRESS)
-                socket.send(DatagramPacket(query, query.size, upstream, DNS_PORT))
-
-                val responseBuffer = ByteArray(1500)
-                val responsePacket = DatagramPacket(responseBuffer, responseBuffer.size)
-                socket.receive(responsePacket)
-                responseBuffer.copyOf(responsePacket.length)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to forward DNS query", e)
-            null
-        }
+    private fun updateNotification() {
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, createNotification())
     }
 
     private fun createNotificationChannel() {
@@ -194,166 +254,51 @@ class LocalDnsSinkholeVpnService : VpnService() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("DNS Sinkhole VPN Active")
-            .setContentText("Blocking distraction domains at the network level.")
+            .setContentTitle("Local DNS filter")
+            .setContentText(status.value.message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(status.value.message))
             .setSmallIcon(android.R.drawable.ic_secure)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .build()
     }
 
+    override fun onRevoke() {
+        finish(VpnState.REVOKED, "VPN permission revoked; DNS filtering is off.")
+        super.onRevoke()
+    }
+
     override fun onDestroy() {
-        super.onDestroy()
-        stopVpn()
+        synchronized(lifecycleLock) {
+            if (status.value.state != VpnState.FAILED && status.value.state != VpnState.REVOKED) {
+                publish(VpnState.STOPPED, "DNS filtering stopped.")
+            }
+            closeTunnel()
+        }
         serviceScope.cancel()
+        super.onDestroy()
     }
 
-    private data class Ipv4UdpDnsPacket(
-        val sourceAddress: ByteArray,
-        val destinationAddress: ByteArray,
-        val sourcePort: Int,
-        val destinationPort: Int,
-        val payload: ByteArray
-    ) {
-        fun buildUdpResponse(dnsPayload: ByteArray): ByteArray {
-            val ipHeaderLength = 20
-            val udpHeaderLength = 8
-            val totalLength = ipHeaderLength + udpHeaderLength + dnsPayload.size
-            val response = ByteArray(totalLength)
-
-            response[0] = 0x45
-            response[1] = 0
-            response.writeShort(2, totalLength)
-            response.writeShort(4, 0)
-            response.writeShort(6, 0)
-            response[8] = 64
-            response[9] = 17
-            destinationAddress.copyInto(response, 12)
-            sourceAddress.copyInto(response, 16)
-            response.writeShort(10, ipv4Checksum(response, 0, ipHeaderLength))
-
-            response.writeShort(20, destinationPort)
-            response.writeShort(22, sourcePort)
-            response.writeShort(24, udpHeaderLength + dnsPayload.size)
-            response.writeShort(26, 0)
-            dnsPayload.copyInto(response, 28)
-            response.writeShort(26, udpChecksum(response, 20, udpHeaderLength + dnsPayload.size, response.copyOfRange(12, 16), response.copyOfRange(16, 20)))
-
-            return response
-        }
-
-        companion object {
-            fun parse(packet: ByteArray): Ipv4UdpDnsPacket? {
-                if (packet.size < 28) return null
-                val version = (packet[0].toInt() ushr 4) and 0x0f
-                if (version != 4) return null
-
-                val ihl = (packet[0].toInt() and 0x0f) * 4
-                if (packet.size < ihl + 8 || packet[9].toInt() and 0xff != 17) return null
-
-                val sourceAddress = packet.copyOfRange(12, 16)
-                val destinationAddress = packet.copyOfRange(16, 20)
-                val sourcePort = packet.readUnsignedShort(ihl)
-                val destinationPort = packet.readUnsignedShort(ihl + 2)
-                val udpLength = packet.readUnsignedShort(ihl + 4)
-                if (udpLength < 8 || packet.size < ihl + udpLength) return null
-
-                return Ipv4UdpDnsPacket(
-                    sourceAddress = sourceAddress,
-                    destinationAddress = destinationAddress,
-                    sourcePort = sourcePort,
-                    destinationPort = destinationPort,
-                    payload = packet.copyOfRange(ihl + 8, ihl + udpLength)
-                )
-            }
+    private class DnsTunnel(
+        val descriptor: ParcelFileDescriptor,
+        val input: ParcelFileDescriptor.AutoCloseInputStream,
+        val output: ParcelFileDescriptor.AutoCloseOutputStream,
+        val forwarder: UdpDnsForwarder
+    ) : Closeable {
+        override fun close() {
+            forwarder.close()
+            input.closeQuietly()
+            output.closeQuietly()
+            descriptor.closeQuietly()
         }
     }
-
-    private data class DnsQuestion(val domain: String, val questionEndOffset: Int)
-
-    private object DnsMessage {
-        fun parseQuestion(message: ByteArray): DnsQuestion? {
-            if (message.size < 12 || message.readUnsignedShort(4) < 1) return null
-
-            var offset = 12
-            val labels = mutableListOf<String>()
-            while (offset < message.size) {
-                val length = message[offset].toInt() and 0xff
-                offset += 1
-                if (length == 0) break
-                if ((length and 0xc0) != 0 || offset + length > message.size) return null
-                labels += message.copyOfRange(offset, offset + length).toString(Charsets.US_ASCII)
-                offset += length
-            }
-
-            if (labels.isEmpty() || offset + 4 > message.size) return null
-            return DnsQuestion(labels.joinToString(".").lowercase(), offset + 4)
-        }
-
-        fun buildNxDomainResponse(query: ByteArray, questionEndOffset: Int): ByteArray {
-            val response = query.copyOf(questionEndOffset)
-            response[2] = 0x81.toByte()
-            response[3] = 0x83.toByte()
-            response.writeShort(6, 0)
-            response.writeShort(8, 0)
-            response.writeShort(10, 0)
-            return response
-        }
-    }
-
 }
 
-private fun ByteArray.readUnsignedShort(offset: Int): Int {
-    return ((this[offset].toInt() and 0xff) shl 8) or (this[offset + 1].toInt() and 0xff)
-}
-
-private fun ByteArray.writeShort(offset: Int, value: Int) {
-    this[offset] = ((value ushr 8) and 0xff).toByte()
-    this[offset + 1] = (value and 0xff).toByte()
-}
-
-private fun ipv4Checksum(data: ByteArray, offset: Int, length: Int): Int {
-    var sum = 0
-    var i = offset
-    while (i < offset + length) {
-        if (i == offset + 10) {
-            i += 2
-            continue
-        }
-        sum += data.readUnsignedShort(i)
-        i += 2
+private fun Closeable?.closeQuietly() {
+    try {
+        this?.close()
+    } catch (_: IOException) {
+        // Closing another independently owned descriptor still proceeds.
     }
-    return finalizeChecksum(sum)
-}
-
-private fun udpChecksum(packet: ByteArray, udpOffset: Int, udpLength: Int, sourceIp: ByteArray, destinationIp: ByteArray): Int {
-    var sum = 0
-    sum += sourceIp.readUnsignedShort(0)
-    sum += sourceIp.readUnsignedShort(2)
-    sum += destinationIp.readUnsignedShort(0)
-    sum += destinationIp.readUnsignedShort(2)
-    sum += 17
-    sum += udpLength
-
-    var i = udpOffset
-    while (i < udpOffset + udpLength) {
-        if (i == udpOffset + 6) {
-            i += 2
-            continue
-        }
-        val high = packet[i].toInt() and 0xff
-        val low = if (i + 1 < udpOffset + udpLength) packet[i + 1].toInt() and 0xff else 0
-        sum += (high shl 8) or low
-        i += 2
-    }
-    val checksum = finalizeChecksum(sum)
-    return if (checksum == 0) 0xffff else checksum
-}
-
-private fun finalizeChecksum(initial: Int): Int {
-    var sum = initial
-    while ((sum ushr 16) != 0) {
-        sum = (sum and 0xffff) + (sum ushr 16)
-    }
-    return sum.inv() and 0xffff
 }

@@ -39,6 +39,7 @@ class WearCommandOutbox internal constructor(
     }
 
     val records: StateFlow<List<WearQueuedCommand>> = journal.records.asStateFlow()
+    private val legacyPreferences = context.getSharedPreferences("wear_command_outbox", Context.MODE_PRIVATE)
 
     init {
         synchronized(journal) {
@@ -48,8 +49,7 @@ class WearCommandOutbox internal constructor(
                 if (entries.any { it.pending }) scheduleRetry()
                 journal.records.value = entries.map { it.record }.sortedBy { it.createdAt }
             } else {
-                val legacy = context.getSharedPreferences("wear_command_outbox", Context.MODE_PRIVATE)
-                    .getStringSet("items", emptySet()).orEmpty().toSet()
+                val legacy = legacyPreferences.getStringSet("items", emptySet()).orEmpty().toSet()
                 var legacyBytes = 0L
                 legacy.forEach {
                     legacyBytes += it.toByteArray(Charsets.UTF_8).size
@@ -122,6 +122,12 @@ class WearCommandOutbox internal constructor(
     fun acknowledge(bytes: ByteArray) {
         val acknowledgement = SyncAppliedAck.decode(bytes) ?: return
         acknowledge(acknowledgement)
+    }
+
+    internal fun clearAppliedReceipts() = synchronized(journal) {
+        // Preserve unsent and failed actions, including migrated ones, in the authoritative journal.
+        save(read().filterNot { it.record.status == WearCommandStatus.APPLIED })
+        check(legacyPreferences.edit().remove("items").commit()) { "Could not clear legacy action receipts" }
     }
 
     fun acknowledge(id: String) {

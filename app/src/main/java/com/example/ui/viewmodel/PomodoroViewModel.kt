@@ -112,7 +112,6 @@ class PomodoroViewModel(application: Application) : AndroidViewModel(application
     val watchFaceRecentColors = wearableSyncManager.watchFaceRecentColors
     val watchFaceLogoState = wearableSyncManager.watchFaceLogoState
     val syncOutboxItems = wearableSyncManager.syncOutboxItems
-    val connectedWatchCount = wearableSyncManager.connectedNodeCount
 
     // Step Counter state
     val stepsTakenInPanic = runtime.stepsTakenInPanic
@@ -122,8 +121,9 @@ class PomodoroViewModel(application: Application) : AndroidViewModel(application
     val activeIncidentAudit: StateFlow<PanicLogEntity?> = _activeIncidentAudit.asStateFlow()
 
     // Local DNS Sinkhole VPN state
-    private val _isDnsSinkholeActive = MutableStateFlow(false)
-    val isDnsSinkholeActive: StateFlow<Boolean> = _isDnsSinkholeActive.asStateFlow()
+    val vpnStatus = com.example.service.LocalDnsSinkholeVpnService.status
+    val isDnsSinkholeActive: StateFlow<Boolean> = vpnStatus.map { it.state == com.example.service.VpnState.ACTIVE }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, vpnStatus.value.state == com.example.service.VpnState.ACTIVE)
 
     val currentTaskName: StateFlow<String> = selectedTask.map { it?.title.orEmpty() }
         .stateIn(viewModelScope, SharingStarted.Eagerly, "")
@@ -175,16 +175,6 @@ class PomodoroViewModel(application: Application) : AndroidViewModel(application
                 } else {
                     unregisterStepSensor()
                     stopPhoneHaptics(application)
-                }
-            }
-        }
-        viewModelScope.launch {
-            currentState.collect { state ->
-                if (domainProfiles.autoActivateDuringFocus()) {
-                    val shouldEnable = state == PomodoroState.FOCUS
-                    if (shouldEnable != _isDnsSinkholeActive.value && (!shouldEnable || VpnService.prepare(application) == null)) {
-                        setDnsSinkholeEnabled(application, shouldEnable)
-                    }
                 }
             }
         }
@@ -293,27 +283,11 @@ class PomodoroViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    /**
-     * Completes and saves the forensic distraction audit metadata to the SQLite database.
-     */
+    fun openIncidentAudit(incidentId: String) = runtime.openIncidentAudit(incidentId)
+
     fun submitIncidentAudit(targetApp: String, triggerReason: String, notes: String) {
         val auditLog = _activeIncidentAudit.value ?: return
-        viewModelScope.launch {
-            repository.updatePanicLog(
-                auditLog.copy(
-                    targetApp = targetApp,
-                    triggerReason = triggerReason,
-                    forensicNotes = notes,
-                    incidentStatus = IncidentStatus.CLOSED
-                )
-            )
-            wearableSyncManager.sendIncidentStatus(auditLog.incidentId, IncidentStatus.CLOSED)
-            _activeIncidentAudit.value = null
-        }
-    }
-
-    fun markDistractionFromWear(incidentId: String) {
-        runtime.markDistractionFromWear(incidentId)
+        runtime.finishAudit(auditLog.copy(targetApp = targetApp, triggerReason = triggerReason, forensicNotes = notes), true)
     }
 
     /**
@@ -321,59 +295,24 @@ class PomodoroViewModel(application: Application) : AndroidViewModel(application
      */
     fun dismissIncidentAudit() {
         val incident = _activeIncidentAudit.value ?: return
-        viewModelScope.launch {
-            if (IncidentStatus.canTransition(incident.incidentStatus, IncidentStatus.DISMISSED)) {
-                repository.updatePanicLog(incident.copy(incidentStatus = IncidentStatus.DISMISSED))
-                wearableSyncManager.sendIncidentStatus(incident.incidentId, IncidentStatus.DISMISSED)
-            }
-            _activeIncidentAudit.value = null
-        }
+        runtime.finishAudit(incident, false)
     }
 
     /**
      * Toggles the system-level Local DNS Sinkhole VPN service.
      */
     fun toggleDnsSinkhole(context: Context) {
-        setDnsSinkholeEnabled(context, !_isDnsSinkholeActive.value)
+        setDnsSinkholeEnabled(context, !isDnsSinkholeActive.value)
     }
 
     fun setDnsSinkholeEnabled(context: Context, enabled: Boolean) {
-        _isDnsSinkholeActive.value = enabled
-
-        val intent = Intent(context, com.example.service.LocalDnsSinkholeVpnService::class.java).apply {
-            action = if (enabled) com.example.service.LocalDnsSinkholeVpnService.ACTION_START else com.example.service.LocalDnsSinkholeVpnService.ACTION_STOP
-        }
-        try {
-            if (!enabled) {
-                context.stopService(intent)
-            } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        } catch (e: Exception) {
-            _isDnsSinkholeActive.value = false
-            Log.e("PomodoroViewModel", "Failed to transition DNS Sinkhole VPN state", e)
-        }
+        runtime.setDnsProtectionEnabled(enabled)
     }
 
     /**
      * Sends an immediate Biometric Frustration Interception alert to the Pixel Watch.
      */
-    fun triggerFrustrationAlert() {
-        viewModelScope.launch {
-            repository.insertIncidentIfAbsent(
-                PanicLogEntity(
-                    incidentType = "FRUSTRATION",
-                    sourceDevice = "PHONE",
-                    incidentStatus = IncidentStatus.CLOSED,
-                    resolvedAt = System.currentTimeMillis(),
-                    taskName = selectedTask.value?.title
-                )
-            )
-        }
-        wearableSyncManager.sendFrustrationAlertMessage()
-    }
+    fun triggerFrustrationAlert() = runtime.triggerFrustrationAlert()
 
     fun temporarilyUnblockDomains(durationMs: Long) {
         domainProfiles.temporarilyUnblock(durationMs)
@@ -446,7 +385,14 @@ class PomodoroViewModel(application: Application) : AndroidViewModel(application
     fun duplicateWatchFacePreset(id: String, name: String) = wearableSyncManager.duplicateWatchFacePreset(id, name)
     fun renameWatchFacePreset(id: String, name: String) = wearableSyncManager.renameWatchFacePreset(id, name)
     fun deleteWatchFacePreset(id: String) = wearableSyncManager.deleteWatchFacePreset(id)
-    fun rememberWatchFaceColor(hex: String) = wearableSyncManager.rememberWatchFaceColor(hex)
+    fun previewWatchFaceColor(target: String, hex: String) {
+        wearableSyncManager.editWatchFaceDraft { com.example.core.sync.WatchFaceColors.preview(it, target, hex) }
+        try {
+            wearableSyncManager.rememberWatchFaceColor(hex)
+        } catch (error: java.io.IOException) {
+            runtime.reportError(error)
+        }
+    }
 
     fun resetWatchFace() {
         wearableSyncManager.resetWatchFaceConfig()
@@ -533,34 +479,63 @@ class PomodoroViewModel(application: Application) : AndroidViewModel(application
         } finally { _backupState.value = _backupState.value.copy(busy = false, settingsPending = runtime.settingsPending.value) }
     }
 
-    suspend fun deleteLocalData(target: String): String = withContext(Dispatchers.IO) {
+    private val _deletionState = MutableStateFlow(DeletionState())
+    val deletionState = _deletionState.asStateFlow()
+    private val _watchPrivacy = MutableStateFlow(com.example.core.sync.WatchPrivacyState())
+    val watchPrivacy = _watchPrivacy.asStateFlow()
+    private var watchRefresh: kotlinx.coroutines.Job? = null
+
+    fun refreshWatchPrivacy() {
+        if (_deletionState.value.busy) return
+        watchRefresh?.cancel()
+        _watchPrivacy.value = com.example.core.sync.WatchPrivacyState()
+        watchRefresh = viewModelScope.launch {
+            _watchPrivacy.value = wearableSyncManager.watchPrivacy()
+        }
+    }
+
+    fun deletePrivacyData(target: PrivacyData) {
+        if (_deletionState.value.busy) return
+        _deletionState.value = DeletionState(busy = true)
+        watchRefresh?.cancel()
+        viewModelScope.launch {
+            try {
+                val message = withContext(Dispatchers.IO) { applyPrivacyAction(target) }
+                _deletionState.value = DeletionState(message = message)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                _deletionState.value = DeletionState(
+                    message = "Could not confirm completion: ${error.message ?: "try again"}",
+                    failed = true)
+            } finally {
+                if (_deletionState.value.busy) _deletionState.value = DeletionState()
+            }
+        }
+    }
+
+    private suspend fun applyPrivacyAction(target: PrivacyData): String {
         check(!_backupState.value.busy) { "Wait for the current backup operation" }
-        if (target in setOf("timer and daily target preferences", "watch face preferences", "watch artwork and face settings", "protection profiles")) {
-            check(database.restoreSettingsDao().pending() == null) { "Finish the pending settings restore before deleting preferences" }
+        if (target in setOf(PrivacyData.TIMER, PrivacyData.FACE, PrivacyData.LOGO, PrivacyData.DOMAINS)) {
+            check(database.restoreSettingsDao().pending() == null) { "Finish the pending settings restore first" }
         }
-        when (target) {
-            "session history" -> database.sessionDao().clearAllSessions()
-            "incident history" -> database.panicDao().clearAllPanicLogs()
-            "tasks" -> database.focusTaskDao().clearAll()
-            "pending sync operations" -> database.syncOutboxDao().clearAll()
-            "timer and daily target preferences" -> {
-                check(database.restoreSettingsDao().pending() == null) { "Finish the pending settings restore before resetting preferences" }
-                runtime.withSettingsRestore {
-                    timerSettingsStore.write(TimerSettings())
-                    focusGoalStore.save(DailyFocusGoalSettings())
-                }
-            }
-            "watch face preferences" -> deleteFacePreferences()
-            "custom logo media" -> { wearableSyncManager.resetWatchFaceLogoAndAwait(); return@withContext "Logo reset queued for the watch" }
-            "watch artwork and face settings" -> {
-                deleteFacePreferences()
-                wearableSyncManager.resetWatchFaceLogoAndAwait()
-                return@withContext "Face preferences deleted; logo reset queued for the watch"
-            }
-            "protection profiles" -> domainProfiles.clearAll()
-            else -> error("Unknown data category")
+        target.watchAction?.let { action ->
+            val result = wearableSyncManager.watchPrivacy(action)
+            _watchPrivacy.value = result
+            check(result.connected == 1) { "Connect exactly one watch" }
+            check(result.report != null) { "No confirmation from the watch. Check it before retrying" }
+            return "The watch confirmed the action"
         }
-        "Deleted $target"
+        return when (target) {
+            PrivacyData.SESSIONS -> { runtime.clearSessionHistory(); "Session history cleared" }
+            PrivacyData.INCIDENTS -> { runtime.clearIncidentHistory(); "Phone incident history cleared" }
+            PrivacyData.TASKS -> { runtime.clearTasks(); "Tasks and selection cleared" }
+            PrivacyData.TIMER -> { runtime.resetTimingPreferences(); "Timer and daily target reset" }
+            PrivacyData.FACE -> { deleteFacePreferences(); "Phone preferences reset; watch update queued" }
+            PrivacyData.LOGO -> { wearableSyncManager.resetWatchFaceLogoAndAwait(); "Phone logo reset; watch update queued" }
+            PrivacyData.DOMAINS -> { domainProfiles.clearAll(); "DNS profiles reset" }
+            PrivacyData.SYNC -> { wearableSyncManager.clearSyncRecords { database.syncOutboxDao().clearAll() }; "Phone sync records cleared" }
+            else -> error("Unsupported privacy action")
+        }
     }
 
     private suspend fun deleteFacePreferences() {

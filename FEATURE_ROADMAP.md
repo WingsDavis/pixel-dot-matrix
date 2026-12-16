@@ -1,6 +1,6 @@
 # Pixel Dot Matrix Feature Roadmap
 
-Last updated: 2026-10-25
+Last updated: 2026-12-12
 
 This roadmap tracks the 20 planned product improvements across the mobile app,
 Wear app, Watch Face Format bundle, synchronization layer, and local data model.
@@ -484,9 +484,9 @@ Pixel Watch, relevant automated tests pass, and `IMPLEMENTATION.md` is updated.
   phone instrumentation sources build, and official WFF v2 schema/memory checks
   pass. No physical-device installation or testing was performed in this pass.
 
-**Current stopping point**
-- Stop after item 16 at the user's request. Items 17-20 still need completion;
-  earlier device-only checks remain open. Do not start item 17 automatically.
+**Continuation**
+- The user authorized local completion of items 17-20 on 2026-12-11, in order.
+  Do not publish or deploy this continuation. Earlier device-only checks remain open.
 
 ### 17. Custom Color Support `[~]`
 
@@ -500,10 +500,19 @@ Pixel Watch, relevant automated tests pass, and `IMPLEMENTATION.md` is updated.
   preview-only until rendering architecture changes.
 
 **Acceptance criteria**
-- [ ] Valid hex/RGB input is normalized consistently.
-- [ ] Low-contrast colors receive a warning without blocking deliberate use.
-- [ ] The UI never claims a custom WFF color was applied when it was not.
-- [ ] Architecture decision is documented before implementation is marked done.
+- [x] Valid hex/RGB input is normalized consistently.
+- [x] Low-contrast colors receive a warning without blocking deliberate use.
+- [x] The UI never claims a custom WFF color was applied when it was not.
+- [x] Architecture decision is documented before implementation is marked done.
+
+**Implementation and verification**
+- Hex/RGB validation, alpha-aware sRGB contrast, normalized recent colors and
+  ordered recreation/restore pass focused phone regressions. Hour/minute/second
+  custom overrides are explicitly preview-only; native colors remain editor-owned.
+- Session rendering uses provider phase tags, not duration thresholds; old provider
+  text remains compatible. Unknown/absent/idle providers leave the clock visible.
+- See [Colors](docs/COLORS.md) for the architecture decision. Physical native-editor
+  previews and runtime session-color rendering remain pending; keep `[~]`.
 
 ## Phase 5: Protection and Privacy
 
@@ -520,9 +529,23 @@ Pixel Watch, relevant automated tests pass, and `IMPLEMENTATION.md` is updated.
 
 **Acceptance criteria**
 - [ ] Valid domains block without breaking unrelated DNS traffic.
-- [ ] Invalid rules cannot enter the active matcher.
-- [ ] Temporary unblock automatically expires after process recreation.
-- [ ] Tests cover DNS parsing, normalization, matching, and forwarding.
+- [x] Invalid rules cannot enter the active matcher.
+- [x] Temporary unblock automatically expires after process recreation.
+- [x] Tests cover DNS parsing, normalization, matching, and forwarding.
+
+**Implementation and verification**
+- Named profiles, strict IDN/label validation, atomic profile selection/deletion,
+  expiry persistence and manual session overrides are implemented.
+- Automatic activation belongs to the application timer runtime, not the phone
+  ViewModel. Focus-running, paused/idle, preference changes, manual off and runtime
+  recreation are covered by focused regression tests.
+- Service-owned VPN state distinguishes starting, active, failed, revoked and off.
+  See [Domains](docs/DOMAINS.md) for DNS-only coverage and upstream disclosure.
+- 10 packet tests and 7 loopback UDP tests pass, including checksums, malformed
+  packets, response matching, large replies, timeout, cancellation and socket
+  protection failure. No public resolver or physical VPN was used for these tests.
+- Actual consent/revocation, device routing, background-start restrictions and
+  radio transitions remain physical checks; keep `[~]`.
 
 ### 19. Unified Incident Capture `[~]`
 
@@ -537,8 +560,20 @@ Pixel Watch, relevant automated tests pass, and `IMPLEMENTATION.md` is updated.
 **Acceptance criteria**
 - [ ] One event produces one incident across both devices.
 - [ ] Offline Wear incidents sync and remain editable on the phone.
-- [ ] Dismissal and completion states reconcile deterministically.
-- [ ] Existing panic logs migrate without data loss.
+- [x] Dismissal and completion states reconcile deterministically.
+- [x] Existing panic logs migrate without data loss.
+
+**Implementation and verification**
+- Phone transactions save canonical status and queue delivery together. The watch
+  journals captures/outcomes and persists received statuses before acknowledging.
+  Terminal outcomes survive late triggers, recoveries and note edits. New panic
+  alerts identify the event rather than guessing from the current screen.
+- Host tests pass for the actual 4 -> 5 -> 6 migrations, offline capture times,
+  duplicate transports, recovery-before-trigger, independent incident IDs,
+  editable saved fields, pending-audit order and watch status recreation.
+- [Incidents](docs/INCIDENTS.md) documents mixed-version limitations. Real paired
+  reconnect and watch delivery, alert suppression and native dialog behavior
+  remain pending. The editable form was tested outside the platform dialog.
 
 ### 20. Privacy Dashboard `[~]`
 

@@ -1,12 +1,9 @@
 package com.example.wear
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
+import androidx.activity.result.contract.ActivityResultContracts
+import com.example.core.sync.SensorAccess
+import com.example.core.sync.WatchPrivacyReport
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -16,7 +13,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.*
 import androidx.compose.animation.animateColorAsState
-import androidx.core.content.ContextCompat
 
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -68,9 +64,10 @@ import java.util.concurrent.TimeUnit
 import com.example.core.goal.DailyFocusProgress
 import com.example.core.sync.SyncAppliedAck
 import com.example.core.sync.WearCommandProtocol
+import com.example.core.sync.IncidentProtocol
 import kotlinx.coroutines.flow.MutableStateFlow
 
-class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, SensorEventListener {
+class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
 
     private val dataClient by lazy { Wearable.getDataClient(this) }
     private val messageClient by lazy { Wearable.getMessageClient(this) }
@@ -82,6 +79,21 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
     private val selectedCommandId = actionSelection.id
     private val localActionFeedback = mutableStateOf<WatchActionFeedback?>(null)
     private val wearHaptics by lazy { WearHaptics(this) }
+    private val incidents by lazy { WearIncidentStore(this) }
+    private var pendingPanic: IncidentProtocol.Panic? = null
+    private var frustrationId: String? = null
+    private val incidentListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, id ->
+        if (id != null && incidents.status(id)?.let { it != "OPEN" } == true) {
+            if (id == frustrationId) {
+                frustrationId = null
+                _isFrustrated.value = false
+            }
+            if (_stateName.value == "PANIC_MODE" && id == (pendingPanic?.id ?: timerSessionId)) {
+                pendingPanic = null
+                restoreTimerState()
+            }
+        }
+    }
 
     // Remote State (synced from phone)
     private val _stateName = mutableStateOf("FOCUS")
@@ -106,9 +118,7 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
     private var autoStartBreaks = false
     private var autoStartFocus = false
 
-    // Wear Local Biometrics
-    private val _heartRate = mutableStateOf(74)
-    private val _heartRateThreshold = mutableStateOf(130f)
+    private val sensorAccess = mutableStateOf<WatchPrivacyReport?>(null)
     private val _stepsTakenInPanic = mutableStateOf(0)
     private val _isFrustrated = mutableStateOf(false)
     private val isVisible = mutableStateOf(false)
@@ -119,33 +129,35 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
     private val activityScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val alertLoop by lazy { WearHapticLoop(activityScope, wearHaptics::cancel) }
 
-    private lateinit var sensorManager: SensorManager
-    private var heartRateSensor: Sensor? = null
-    private var stepDetectorSensor: Sensor? = null
+    private val sensors by lazy {
+        WearSensorPrivacy.Foreground(this,
+            inPanic = { _stateName.value == "PANIC_MODE" },
+            onHeartRate = { bpm ->
+                getSharedPreferences("pomodoro_sync_prefs", MODE_PRIVATE).edit()
+                    .putInt("current_hr", bpm).putLong("current_hr_at", System.currentTimeMillis()).apply()
+                ComplicationUpdates.heartRate(this)
+                if (bpm > 130 && _stateName.value != "PANIC_MODE") triggerPanicOnPhone()
+            },
+            onStep = {
+                _stepsTakenInPanic.value += 1
+                if (_stepsTakenInPanic.value == 50) resolvePanicOnPhone()
+            },
+            onAccessChanged = { sensorAccess.value = it }
+        )
+    }
+    private val requestSensor = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        sensors.refresh()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         actionSelection.restore(savedInstanceState)
 
+        incidents.observe(incidentListener)
         restoreTimerState()
         navigateFromComplication(intent)
 
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        heartRateSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE)
-        stepDetectorSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
-
-        if (hasHeartRatePermission()) {
-            heartRateSensor?.let {
-                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
-            }
-        }
-
-        val userTriggeredPanic = intent.getBooleanExtra("TRIGGER_PANIC", false) ||
-            intent.data?.host == "trigger"
-        if (userTriggeredPanic) {
-            _stateName.value = "PANIC_MODE"
-        }
-        if (userTriggeredPanic) {
+        if (savedInstanceState == null && intent.getBooleanExtra("TRIGGER_PANIC", false)) {
             triggerPanicOnPhone()
         }
         applyAlertIntent(intent)
@@ -157,9 +169,6 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
                 val isRunning by _isRunning
                 val currentTaskSummary by _currentTaskSummary
                 val nextTaskSummary by _nextTaskSummary
-                val heartRate by _heartRate
-                val heartRateThreshold by _heartRateThreshold
-                val stepsTakenInPanic by _stepsTakenInPanic
                 val isFrustrated by _isFrustrated
                 val hapticSettings by wearHaptics.settings.collectAsState()
                 val commandRecords by (commandOutboxResult.getOrNull()?.records ?: emptyCommandRecords).collectAsState()
@@ -214,6 +223,7 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
                 }
 
                 LaunchedEffect(stateName, isFrustrated, isVisible.value, visibilityGeneration.intValue, recoveryQuiet.value, hapticSettings.enabled) {
+                    sensors.refresh()
                     if (stateName != "PANIC_MODE") {
                         recoveryQuiet.value = false
                         inRecovery.value = false
@@ -228,11 +238,6 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
                         }
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED) {
-                            stepDetectorSensor?.let {
-                                sensorManager.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_UI)
-                            }
-                        }
                     } else {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                             setShowWhenLocked(false)
@@ -240,7 +245,6 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
                         }
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-                        stepDetectorSensor?.let { sensorManager.unregisterListener(this@MainActivity, it) }
                     }
                     when {
                         !isVisible.value || !hapticSettings.enabled -> stopVibrator()
@@ -283,14 +287,11 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
 
                 if (isFrustrated && stateName != "PANIC_MODE") {
                     FrustrationWarningScreen(
-                        heartRate = heartRate,
                         onTakeBreak = {
+                            finishFrustration("CLOSED")
                             sendTimerCommand("START_SHORT_BREAK")
-                            _isFrustrated.value = false
                         },
-                        onDismiss = {
-                            _isFrustrated.value = false
-                        }
+                        onDismiss = { finishFrustration("DISMISSED") }
                     )
                 } else {
                     Box(modifier = Modifier.fillMaxSize().background(animatedBackgroundColor)) {
@@ -423,6 +424,8 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
                         4 -> {
                             WearQuickActions(
                                 haptics = wearHaptics,
+                                sensorAccess = sensorAccess.value,
+                                onPermission = { requestSensor.launch(it) },
                                 currentTask = currentTaskSummary,
                                 nextTask = nextTaskSummary,
                                 feedback = feedback,
@@ -475,9 +478,9 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
     }
 
     override fun onDestroy() {
+        incidents.stopObserving(incidentListener)
         super.onDestroy()
         dataClient.removeListener(this)
-        sensorManager.unregisterListener(this)
         activityScope.cancel()
         stopVibrator()
     }
@@ -487,15 +490,17 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
         super.onSaveInstanceState(outState)
     }
 
-    override fun onStart() {
-        super.onStart()
+    override fun onResume() {
+        super.onResume()
+        sensors.resume()
         visibilityGeneration.intValue++
         isVisible.value = true
     }
-    override fun onStop() {
+    override fun onPause() {
         isVisible.value = false
+        sensors.pause()
         stopVibrator()
-        super.onStop()
+        super.onPause()
     }
 
     // --- Bidirectional Wearable Communication ---
@@ -523,11 +528,27 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
     }
 
     private fun triggerPanicOnPhone() {
-        sendMessageToPhone("/panic/trigger", "TRIGGER_PANIC")
+        if (_stateName.value == "PANIC_MODE" || pendingPanic != null) return
+        val id = UUID.randomUUID().toString()
+        val time = System.currentTimeMillis()
+        pendingPanic = IncidentProtocol.Panic(id, time)
+        _stepsTakenInPanic.value = 0
+        _stateName.value = "PANIC_MODE"
+        sendMessageToPhone(IncidentProtocol.TRIGGER, IncidentProtocol.panicAction(true, id, time))
     }
 
     private fun resolvePanicOnPhone() {
-        sendMessageToPhone("/panic/resolve", "RESOLVE_PANIC")
+        val event = pendingPanic
+        val id = event?.id ?: timerSessionId
+        val time = event?.capturedAt ?: timerUpdatedAtEpochMs.coerceAtLeast(1)
+        sendMessageToPhone(IncidentProtocol.RESOLVE, IncidentProtocol.panicAction(false, id, time))
+        recoveryQuiet.value = true
+    }
+
+    private fun finishFrustration(status: String) {
+        frustrationId?.let { id -> sendMessageToPhone(IncidentProtocol.OUTCOME, IncidentProtocol.status(id, status)) }
+        frustrationId = null
+        _isFrustrated.value = false
     }
 
     private fun sendMessageToPhone(path: String, payload: String) {
@@ -537,7 +558,13 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
                 commandOutbox.sendOrQueue(path, payload, timerRevision, commandId)
                 withContext(Dispatchers.Main) { if (selectedCommandId.value == commandId) localActionFeedback.value = null }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { showActionFailure(e, commandId) }
+                withContext(Dispatchers.Main) {
+                    if (path == IncidentProtocol.TRIGGER && pendingPanic?.id == payload.split('|').getOrNull(1)) {
+                        pendingPanic = null
+                        restoreTimerState()
+                    }
+                    showActionFailure(e, commandId)
+                }
             }
         }
     }
@@ -661,13 +688,19 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
     }
 
     private fun applyAlertIntent(intent: android.content.Intent) {
-        val apply = {
-            if (intent.getBooleanExtra("TRIGGER_FRUSTRATION", false)) _isFrustrated.value = true
-            if (intent.getBooleanExtra("FORCE_PANIC_UI", false)) _stateName.value = "PANIC_MODE"
+        val raw = intent.getStringExtra(WearIncidentStore.EXTRA_ALERT) ?: return
+        val alert = runCatching { IncidentProtocol.alert(raw) }.getOrNull() ?: return
+        val panic = intent.getBooleanExtra("FORCE_PANIC_UI", false)
+        WearAlertAcceptance.accept(intent.getStringExtra(WearAlertAcceptance.EXTRA_TOKEN)) {
+            if (!incidents.canAlert(alert, panic)) return@accept
+            if (panic) {
+                pendingPanic = IncidentProtocol.Panic(alert.incidentId, alert.createdAt)
+                _stateName.value = "PANIC_MODE"
+            } else {
+                frustrationId = alert.incidentId
+                _isFrustrated.value = true
+            }
         }
-        if (intent.hasExtra(WearAlertAcceptance.EXTRA_TOKEN)) {
-            WearAlertAcceptance.accept(intent.getStringExtra(WearAlertAcceptance.EXTRA_TOKEN), apply)
-        } else apply()
     }
 
     private fun navigateFromComplication(intent: android.content.Intent) {
@@ -697,6 +730,9 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
                     } else 0L
                     val reconciledSeconds = newSeconds - elapsedSeconds.toInt()
                     val eventId = dataMap.getString("session_id") ?: incomingRevision.toString()
+                    if (newState == "PANIC_MODE" && incidents.status(eventId)?.let { it != "OPEN" } == true) continue
+                    if (newState == "PANIC_MODE" && eventId != timerSessionId) _stepsTakenInPanic.value = 0
+                    pendingPanic = null
                     if (newState != _stateName.value && newState != "PANIC_MODE" && _stateName.value != "PANIC_MODE") {
                         alertLoop.stop()
                         wearHaptics.play(WearHaptics.transitionPattern(_stateName.value, newState, dataMap.getBoolean("is_running")),
@@ -707,7 +743,7 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
                         _secondsRemaining.value > 300 && reconciledSeconds in 1..300) {
                         wearHaptics.play(WearHapticPattern.FIVE_MINUTE_WARNING, eventId = "$eventId:300")
                     }
-                    if (newState != "FOCUS") _isFrustrated.value = false
+                    if (newState != "FOCUS" || timerSessionId != eventId) _isFrustrated.value = false
                     _stateName.value = newState
                     _secondsRemaining.value = reconciledSeconds
                     _isRunning.value = dataMap.getBoolean("is_running")
@@ -799,6 +835,12 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
         autoStartFocus = prefs.getBoolean("auto_start_focus", false)
         _currentTaskSummary.value = prefs.getString("current_task", "").orEmpty().take(40)
         _nextTaskSummary.value = prefs.getString("next_task", "").orEmpty().take(40)
+        if (_stateName.value == "PANIC_MODE" && incidents.status(timerSessionId)?.let { it != "OPEN" } == true) {
+            // The canonical timer snapshot may arrive after the outcome. Never replay the resolved alert.
+            _stateName.value = "FOCUS"
+            _isRunning.value = false
+            _secondsRemaining.value = focusDuration
+        }
         val before = Triple(_stateName.value, _secondsRemaining.value, _isRunning.value)
         if (_isRunning.value && hasWearAuthority) {
             var elapsedSeconds = ((System.currentTimeMillis() - timerUpdatedAtEpochMs).coerceAtLeast(0L) / 1_000L).toInt()
@@ -845,20 +887,6 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
             eventId = "$timerSessionId:${_stateName.value}")
     }
 
-    private fun hasHeartRatePermission(): Boolean {
-        val hasBodySensors = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.BODY_SENSORS
-        ) == PackageManager.PERMISSION_GRANTED
-        val hasReadHeartRate = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
-            ContextCompat.checkSelfPermission(
-                this,
-                "android.permission.health.READ_HEART_RATE"
-            ) == PackageManager.PERMISSION_GRANTED
-
-        return hasBodySensors && hasReadHeartRate
-    }
-
     private fun acknowledgeWatchAction(payload: ByteArray) {
         val copy = payload.copyOf()
         activityScope.launch(Dispatchers.IO) {
@@ -899,42 +927,6 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener, Sens
         alertLoop.stop(force = true)
     }
 
-    // --- SensorEventListener ---
-
-    override fun onSensorChanged(event: SensorEvent) {
-        when (event.sensor.type) {
-            Sensor.TYPE_HEART_RATE -> {
-                if (event.values.isNotEmpty()) {
-                    val hr = event.values[0].toInt()
-                    _heartRate.value = hr
-
-                    // Save to prefs for complication
-                    val prefs = getSharedPreferences("pomodoro_sync_prefs", Context.MODE_PRIVATE)
-                    prefs.edit().putInt("current_hr", hr).putLong("current_hr_at", System.currentTimeMillis()).apply()
-                    ComplicationUpdates.heartRate(this)
-
-                    if (hr > _heartRateThreshold.value) {
-                        if (_stateName.value != "PANIC_MODE") {
-                            triggerPanicOnPhone()
-                        }
-                    }
-                }
-            }
-            Sensor.TYPE_STEP_DETECTOR -> {
-                if (_stateName.value == "PANIC_MODE") {
-                    val nextSteps = _stepsTakenInPanic.value + 1
-                    _stepsTakenInPanic.value = nextSteps
-                    if (nextSteps >= 50) {
-                        resolvePanicOnPhone()
-                        // Local state reset happens on response from phone
-                    }
-                }
-            }
-        }
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-
     companion object {
         private const val TAG = "WearMainActivity"
         private const val ROTARY_PAGE_THRESHOLD_PX = 28f
@@ -967,77 +959,18 @@ internal fun DailyFocusTargetScreen(progress: DailyFocusProgress?) {
 
 @Composable
 fun FrustrationWarningScreen(
-    heartRate: Int,
     onTakeBreak: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF0D2240))
-            .padding(horizontal = 18.dp),
-        contentAlignment = Alignment.Center
+    ScalingLazyColumn(
+        modifier = Modifier.fillMaxSize().background(Color.Black),
+        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+        autoCentering = null
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Default.Spa,
-                contentDescription = null,
-                tint = Color(0xFF7DD3FC),
-                modifier = Modifier.size(28.dp)
-            )
-            Text(
-                text = "BURNOUT",
-                style = WearTypography.title2,
-                color = CardWhite,
-                textAlign = TextAlign.Center
-            )
-            Text(
-                text = "Warning",
-                style = WearTypography.caption1,
-                color = CardWhite.copy(alpha = 0.7f),
-                textAlign = TextAlign.Center
-            )
-            Text(
-                text = "$heartRate BPM",
-                style = WearTypography.display2.copy(fontSize = 30.sp, fontWeight = FontWeight.Bold),
-                color = Color(0xFF7DD3FC),
-                textAlign = TextAlign.Center
-            )
-            Text(
-                text = "Stress spike detected",
-                style = WearTypography.caption2,
-                color = CardWhite.copy(alpha = 0.75f),
-                textAlign = TextAlign.Center
-            )
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    onClick = onTakeBreak,
-                    modifier = Modifier.size(width = 82.dp, height = 40.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        backgroundColor = Color(0xFF7DD3FC),
-                        contentColor = CardBlack
-                    )
-                ) {
-                    Text("TAKE 5", fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                }
-                Button(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(width = 82.dp, height = 40.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        backgroundColor = Color(0xFF1F2937),
-                        contentColor = CardWhite
-                    )
-                ) {
-                    Text("DISMISS", fontSize = 9.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
+        item { Text("BREAK REMINDER", fontFamily = DotMatrixFont, fontSize = 14.sp, textAlign = TextAlign.Center) }
+        item { DotMatrixActionButton("SHORT BREAK", Icons.Default.Coffee, TealAccent, onTakeBreak) }
+        item { DotMatrixActionButton("DISMISS", Icons.Default.Close, CardWhite, onDismiss) }
     }
 }
 
@@ -1091,7 +1024,9 @@ internal fun WearQuickActions(
     onRetry: (String) -> Unit,
     onFocus: () -> Unit,
     onBreak: () -> Unit,
-    onDistraction: () -> Unit
+    onDistraction: () -> Unit,
+    sensorAccess: WatchPrivacyReport? = null,
+    onPermission: (String) -> Unit = {}
 ) {
     ScalingLazyColumn(
         state = listState,
@@ -1144,7 +1079,7 @@ internal fun WearQuickActions(
         items(failedCommands.size) { index ->
             val failed = failedCommands[index]
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("${failed.action.replace('_', ' ')} FAILED", fontSize = 11.sp, color = PanicRed,
+                Text("${if (failed.path == IncidentProtocol.OUTCOME) "INCIDENT" else failed.action.substringBefore('|').replace('_', ' ')} FAILED", fontSize = 11.sp, color = PanicRed,
                     maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
                 failed.error?.let { Text(it, fontSize = 11.sp, maxLines = 2,
                     overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center) }
@@ -1154,6 +1089,16 @@ internal fun WearQuickActions(
         item { WatchHapticToggle(haptics) }
         item { WatchHapticIntensity(haptics) }
         item { DotMatrixActionButton("TEST HAPTIC", Icons.Default.Vibration, TealAccent) { haptics.play(WearHapticPattern.SUCCESS) } }
+        if (sensorAccess?.heart == SensorAccess.DENIED) {
+            item { DotMatrixActionButton("ALLOW HEART RATE", Icons.Default.Favorite, TealAccent) {
+                onPermission(WearSensorPrivacy.heartPermission)
+            } }
+        }
+        if (sensorAccess?.steps == SensorAccess.DENIED) {
+            item { DotMatrixActionButton("ALLOW STEPS", Icons.Default.DirectionsWalk, TealAccent) {
+                WearSensorPrivacy.stepPermission?.let(onPermission)
+            } }
+        }
     }
 }
 

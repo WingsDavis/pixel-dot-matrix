@@ -108,6 +108,7 @@ class WearComplicationProvidersTest {
 
     @Test
     fun missingHeartRateAndStreakNeverInventMeasurements() {
+        shadowOf(context as android.app.Application).grantPermissions(WearSensorPrivacy.heartPermission)
         val provider = create(CustomTextComplicationService::class.java)
         for (type in listOf(ComplicationType.SHORT_TEXT, ComplicationType.LONG_TEXT)) {
             for (mode in listOf("heart_rate", "streak")) {
@@ -128,6 +129,7 @@ class WearComplicationProvidersTest {
 
     @Test
     fun heartRateExpiresWithoutAnotherRequestAndRejectsStaleOrFutureSamples() {
+        shadowOf(context as android.app.Application).grantPermissions(WearSensorPrivacy.heartPermission)
         config.edit().putString("left_slot_mode", "heart_rate").commit()
         val provider = create(CustomTextComplicationService::class.java)
         val sampledAt = System.currentTimeMillis() - 1000L
@@ -144,6 +146,16 @@ class WearComplicationProvidersTest {
             sync.edit().putLong("current_hr_at", invalid).commit()
             assertTrue(request(provider) is NoDataComplicationData)
         }
+    }
+
+    @Test
+    fun revocationClearsStoredHeartRateAndSuppressesTheComplication() {
+        shadowOf(context as android.app.Application).denyPermissions(WearSensorPrivacy.heartPermission)
+        config.edit().putString("left_slot_mode", "heart_rate").commit()
+        sync.edit().putInt("current_hr", 82).putLong("current_hr_at", System.currentTimeMillis()).commit()
+        assertTrue(request(create(CustomTextComplicationService::class.java)) is NoDataComplicationData)
+        assertFalse(sync.contains("current_hr"))
+        assertFalse(sync.contains("current_hr_at"))
     }
 
     @Test
@@ -227,6 +239,60 @@ class WearComplicationProvidersTest {
         val expired = request(provider, ComplicationType.RANGED_VALUE) as RangedValueComplicationData
         assertEquals(-1f, expired.value, 0f)
         assertNull(expired.dynamicValue)
+    }
+
+    @Test
+    fun progressPhaseTitlesDoNotDependOnCustomDurationOrRunningState() {
+        data class Phase(val state: String, val key: String, val tag: String, val text: String, val durations: List<Int>)
+        val provider = create(PomodoroProgressComplicationService::class.java)
+        val phases = listOf(
+            Phase("FOCUS", "focus_duration", "PPFOCUS", "Focus", listOf(60, 300, 1100, 1500, 1800, 3600)),
+            Phase("SHORT_BREAK", "short_break_duration", "PPSHORT", "Short Break", listOf(60, 300, 1100, 1500)),
+            Phase("LONG_BREAK", "long_break_duration", "PPLONG", "Long Break", listOf(300, 1100, 1500, 1800, 2700))
+        )
+        for (phase in phases) for (duration in phase.durations) for (running in listOf(false, true)) {
+            sync.edit().clear().putString("state", phase.state).putInt(phase.key, duration)
+                .putInt("seconds_remaining", duration).putBoolean("is_running", running)
+                .putLong("timer_updated_at", System.currentTimeMillis()).commit()
+            val data = request(provider, ComplicationType.RANGED_VALUE) as RangedValueComplicationData
+            val label = "${phase.state}, ${duration}s, running=$running"
+            assertEquals(label, phase.tag, data.title!!.getTextAt(context.resources, Instant.now()).toString())
+            assertEquals(label, phase.text, data.text!!.getTextAt(context.resources, Instant.now()).toString())
+            assertTrue(label, phase.tag.length <= 7)
+            assertEquals(label, duration.toFloat(), data.max, 0f)
+            if (running) {
+                assertTrue(label, data.value in 0f..duration.toFloat())
+                assertNotNull(label, data.dynamicValue)
+            } else {
+                assertEquals(label, -1f, data.value, 0f)
+                assertNull(label, data.dynamicValue)
+            }
+        }
+        for (duration in listOf(60, 300, 1100, 1500, 1800)) {
+            sync.edit().clear().putString("state", "PANIC_MODE").putInt("focus_duration", duration)
+                .putInt("short_break_duration", duration).putInt("long_break_duration", duration).commit()
+            val data = request(provider, ComplicationType.RANGED_VALUE) as RangedValueComplicationData
+            assertEquals("PPPANIC", data.title!!.getTextAt(context.resources, Instant.now()).toString())
+            assertEquals("Panic", data.text!!.getTextAt(context.resources, Instant.now()).toString())
+            assertEquals(60f, data.max, 0f)
+            assertEquals(60f, data.value, 0f)
+            assertTap(data, ComplicationActions.openPanic(context))
+        }
+    }
+
+    @Test
+    fun progressPreviewAndUnknownOrExpiredStateKeepTheIdleSentinel() {
+        val provider = create(PomodoroProgressComplicationService::class.java)
+        val preview = provider.getPreviewData(ComplicationType.RANGED_VALUE) as RangedValueComplicationData
+        assertEquals("PPIDLE", preview.title!!.getTextAt(context.resources, Instant.now()).toString())
+        assertEquals(-1f, preview.value, 0f)
+        for (state in listOf("UNKNOWN", "FOCUS", "SHORT_BREAK", "LONG_BREAK")) {
+            sync.edit().clear().putString("state", state).putBoolean("is_running", true)
+                .putInt("seconds_remaining", 60).putLong("timer_updated_at", 1L).commit()
+            val data = request(provider, ComplicationType.RANGED_VALUE) as RangedValueComplicationData
+            assertEquals(state, -1f, data.value, 0f)
+            assertNull(state, data.dynamicValue)
+        }
     }
 
     @Test

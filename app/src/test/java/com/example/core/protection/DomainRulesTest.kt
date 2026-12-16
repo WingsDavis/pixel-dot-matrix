@@ -10,4 +10,10 @@ class DomainRulesTest {
         assertTrue(DomainRules.matches("www.reddit.com", setOf("reddit.com")))
         assertFalse(DomainRules.matches("notreddit.com", setOf("reddit.com")))
     }
+    @Test fun normalizesIdnAndRejectsCredentialsPortsAndMalformedNames() {
+        assertEquals("xn--bcher-kva.example", DomainRules.normalize("B\u00dcCHER.example."))
+        listOf("https://name@host.com", "host.com:53", "example.com..", "*.example.com", "a..com", "\u0000bad.com").forEach {
+            assertNull(it, DomainRules.normalize(it))
+        }
+    }
 }
